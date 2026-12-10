@@ -263,3 +263,10 @@ switching:
 - Local SELinux rules are read from `~/.config/airtight-box/selinux-local.cil`.
   If only the old `~/.config/podman-isolated/selinux-local.cil` exists, it is
   still used.
+
+## License
+
+Copyright (C) 2026 Paolo Santucci.
+
+airtight-box is free software, released under the
+[GNU General Public License version 3](LICENSE) (`GPL-3.0-only`).
