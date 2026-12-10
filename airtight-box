@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Paolo Santucci
+#
 # airtight-box (formerly podman-isolated.sh)
 # Persistent rootless Podman sandbox for Linux (Fedora / Podman 5-6 / cgroups v2).
 # Dedicated home; optional Wayland socket; no host D-Bus or X11 mounts.
