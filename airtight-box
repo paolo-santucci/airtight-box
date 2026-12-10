@@ -1,0 +1,1822 @@
+#!/usr/bin/env bash
+# airtight-box (formerly podman-isolated.sh)
+# Persistent rootless Podman sandbox for Linux (Fedora / Podman 5-6 / cgroups v2).
+# Dedicated home; optional Wayland socket; no host D-Bus or X11 mounts.
+# Optional SELinux domain podman_isolated.process for --gui wayland and --kvm.
+# Each container has a dedicated, reusable home under ~/podman-home/NAME.
+set -Eeuo pipefail
+
+usage() {
+    cat <<'HELP'
+Usage: airtight-box NAME [DISTRO[:TAG] | IMAGE] [options]
+       airtight-box --start|--stop|--restart|--enter NAME
+       airtight-box --gui-start|--gui-stop|--gui-status|--root NAME
+       airtight-box --gui-run NAME COMMAND [ARG...] (native|waypipe|wayland)
+       airtight-box --mount|--browse|--unmount NAME
+       airtight-box --setup-shell NAME       Add prompt to an existing container
+       airtight-box --sudo-session NAME      Temporary sudo in original container (experimental)
+       airtight-box --root-run NAME COMMAND [ARG...]
+       airtight-box --completion bash       Emit Bash TAB completion
+       airtight-box --install-completion    Install Bash TAB completion for your user
+       airtight-box --selinux-policy [enforcing|permissive]  Emit the SELinux CIL module
+       airtight-box --selinux-learn         Turn AVC records on stdin into CIL rules
+  --gui none|native|waypipe|wayland|isolated|headless  Default: none
+  --kvm                         Pass /dev/kvm (Android emulator, nested VMs)
+  --gui-size WIDTHxHEIGHT        Weston output size (default: 1280x800)
+  --gui-renderer auto|gl|pixman  Weston compositor renderer (default: auto)
+  --distro NAME                 fedora, ubuntu, debian, archlinux, alpine,
+                                opensuse, opensuse-tumbleweed, almalinux, rockylinux
+  --version TAG                 Image tag for --distro or positional distro
+  --image IMAGE                 Custom OCI image (fully qualified recommended)
+  --home-mode isolated|shared   Default: isolated; shared maps host UID/GID
+  --gpu auto|intel|nvidia|both|none  Default: auto (available Intel and NVIDIA)
+  --shell auto|/bin/bash|/bin/sh  Default: Bash if installed, otherwise sh
+  --packages                    Allow selected capabilities for root package management
+  --bootstrap auto|minimal|dev  Default: dev with --packages, minimal otherwise
+  --memory SIZE                 Default: 8g
+  --cpus NUMBER                 Default: 4
+  --pids NUMBER                 Default: 512 (threads count: use 4096 for emulator/Gradle)
+  --help                        Show this help
+Bash completion: airtight-box --install-completion (re-run after updates),
+or add to ~/.bashrc: source <(airtight-box --completion bash)
+Default image: docker.io/library/fedora:latest
+Home: /home/NAME, bind-mounted from ~/podman-home/NAME (mode 0700).
+Development user: host login name, internal UID/GID 1000.
+Bash is the default interactive shell; bootstrap selects sh if Bash
+is absent. Bash prompt includes 📦; existing startup files are preserved, with
+an idempotent guarded prompt block appended. --setup-shell updates prompts in
+existing containers but does not change their immutable creation settings.
+Isolated: subordinate UID/GID; shared: mapped to the invoking host user.
+--root is an explicit host-initiated administrative shell; use --packages
+when creating a development container if package management is needed.
+Account bootstrap runs in a disposable rootless container with no home, GPU or
+host session mounts. Existing UID 1000 accounts are normalized; ambiguous name
+or group conflicts fail closed. A local prepared image is created automatically.
+With --packages, bootstrap installs basic development tools unless --bootstrap
+minimal is specified. --bootstrap dev is also available without --packages.
+--sudo-session requires a stopped, managed --packages container, crun, jq,
+flock, stty and an interactive terminal. Opens UID 1000 in the original container
+via direct OCI exec with NNP disabled only for that process and descendants.
+No snapshots or replacement containers. System and home changes persist.
+The session sets terminal newline processing and initial size; crun forwards
+window resize events. Host terminal settings are restored on exit.
+The script stops the container and removes its temporary sudoers rule on exit.
+Never run other sessions or agents concurrently. Only trusted setup scripts.
+Experimental: fails closed if runtime or security preflight does not match.
+--root-run runs one explicitly authorized command without changing sudo policy.
+The development user must have no effective, permitted, inheritable or ambient
+capabilities; --packages sets a limited bounding set for administrative exec.
+SSHFS: install fuse-sshfs on Fedora host and an OpenSSH sftp-server in the
+container (Fedora: openssh-server). No SSH daemon or network port needed.
+Isolated: SSHFS mounts are opt-in under ~/podman-mounts/NAME.
+Shared: direct access under ~/podman-home/NAME, even when stopped; no SSHFS.
+--mount/--browse use the direct home in shared mode; --unmount is a no-op.
+Existing legacy containers retain their original mapping and home.
+Existing home directories are reused; never deleted. In isolated mode :U
+recursively changes ownership and :Z relabels the home; back up data first.
+Shared mode preserves file ownership but requires host-owned home directory.
+UID mapping: auto:size=65536 (isolated), or
+keep-id:uid=1000,gid=1000,size=65536 (shared).
+Mode is chosen at creation; switching requires recreation and data migration.
+Shared loses UID/GID separation but does not mount the rest of the host home.
+Images must contain /bin/sh, coreutils (or equivalent), id and awk; use trusted images only.
+Bootstrap detects apt, dnf, zypper, pacman or apk; an unsupported package manager
+requires a preconfigured image with compatible shadow account tools.
+GUI: isolated/headless use Weston on demand (host Weston and systemd --user).
+Native uses python3 on host and a direct, already-connected Wayland fd for
+--gui-run NAME COMMAND; no host Wayland socket mount, no proxy. One connection
+per launch; multi-connection apps may not work. No X11 or host D-Bus.
+With SELinux enforcing, native mode is normally blocked: the kernel revokes the
+inherited Mutter socket when the process enters container_t.
+Waypipe: --gui-run NAME COMMAND forwards one application through waypipe over
+the podman exec stdio channel (as SSHFS does). Only bytes cross the boundary;
+no host socket or file descriptor enters the container, which keeps its own
+SELinux label. Host needs waypipe and python3; bootstrap installs waypipe and
+socat in the image. Buffers use shared memory (--no-gpu); application GPU
+access for compute is independent. Ctrl-C closes the forwarded application.
+Wayland: the host Wayland socket file is bind-mounted, so applications started
+from any container shell open windows directly (multiple windows, GPU buffers;
+run Xwayland inside the container for X11 apps such as the Android emulator).
+Requires the podman_isolated SELinux domain (see SELinux below). At each start
+the script labels the host socket podman_isolated.wayland_socket and, for
+isolated homes, adds o+w (the runtime directory itself stays 0700). Containers
+start only inside the desktop session; after logout/login use --restart.
+Never mounted: host D-Bus (can start host processes via systemd), X11, Podman,
+ssh-agent/gpg-agent sockets, or the whole runtime directory.
+KVM: --kvm passes /dev/kvm and also runs the container as podman_isolated.process.
+SELinux setup (once; requires the udica package for its container templates):
+  airtight-box --selinux-policy permissive > podman_isolated.cil
+  sudo semodule -i podman_isolated.cil /usr/share/udica/templates/base_container.cil \
+       /usr/share/udica/templates/net_container.cil
+Learning phase (permissive for this domain only): optionally sudo semodule -DB to
+log dontaudit denials, use the GUI apps you need, then
+  sudo ausearch -m AVC -ts boot | airtight-box --selinux-learn \
+       >> ~/.config/airtight-box/selinux-local.cil
+Review the rules (sensitive targets are commented out), sudo semodule -B, then
+install --selinux-policy (enforcing) the same way. Local rules are included.
+New containers support ordinary podman start/stop/exec, with GUI off initially.
+Use --gui-stop to close Weston independently. A watcher stops Weston when
+the container stops (including a native podman stop).
+Automatic subscription mounts are disabled for script calls. For raw Podman,
+use an empty user mounts.conf (see warning on creation); this affects all
+rootless containers of this user. Legacy socket mounts require recreation.
+Network: Pasta (Fedora package passt), with host address mapping and automatic
+port forwarding disabled. Other host/LAN addresses may still be reachable.
+Headless auto uses Pixman composition; application GPU access is independent.
+Screen capture/input automation tools and XWayland are not installed automatically.
+Except the Wayland socket in wayland mode, no host session socket is relabelled.
+SELinux stays enabled. GPU access and socket access can require host policy.
+Home and container are retained if startup fails.
+HELP
+}
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+
+
+# No external state files: GUI settings live in Podman labels.
+# Explicit empty mounts file prevents automatic subscription mounts on create/start.
+# Podman 5 provides this global (hidden) flag; fail closed if unsupported.
+pod=(podman --remote=false --default-mounts-file=/dev/null)
+# Internal identifiers (labels, SELinux types, host paths, shell markers) keep
+# the podman-isolated name, so containers created before the rename keep working.
+label_prefix=io.podman-isolated
+validate_name() {
+    [[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ && ${#1} -le 63 ]] || die 'Invalid container name.'
+}
+local_engine() {
+    (( EUID != 0 )) || die 'Run as your regular user, without sudo.'
+    command -v podman >/dev/null || die 'Podman is not installed.'
+    local rootless
+    rootless=$("${pod[@]}" info --format '{{.Host.Security.Rootless}}') || die 'Podman info failed (requires support for --default-mounts-file=/dev/null). No fallback to automatic mounts.'
+    [[ $rootless == true ]] || die 'Podman is not rootless.' 
+}
+get_label() {
+    "${pod[@]}" inspect --format "{{index .Config.Labels \"$label_prefix.$1\"}}" "$name"
+}
+running() { [[ $("${pod[@]}" inspect --format '{{.State.Running}}' "$name") == true ]]; }
+# Persistent bind source, not a transient socket. Private ancestors prevent
+# unrelated host users from reaching the permissive dedicated socket.
+setup_gui_paths() {
+    local host_home
+    host_home=$(realpath -e -- "$HOME")
+    gui_base="$host_home/.podman-isolated-gui"
+    gui_dir="$gui_base/$name"
+    gui_socket="$gui_dir/display"
+    gui_unit="podman-isolated-weston-${name}.service"
+    (( $(LC_ALL=C printf '%s' "$gui_socket" | wc -c) < 108 )) || die 'Weston socket path is too long; choose a shorter container name.'
+}
+prepare_gui_dir() {
+    setup_gui_paths
+    private_dir "$gui_base"
+    if [[ ! -e $gui_dir && ! -L $gui_dir ]]; then mkdir -m 711 -- "$gui_dir"; fi
+    [[ -d $gui_dir && ! -L $gui_dir && -O $gui_dir && $(stat -c '%a' -- "$gui_dir") == 711 ]] || die "Unsafe dedicated GUI directory: $gui_dir"
+    # No unrelated files should be shared with the container.
+    [[ -z $(find "$gui_dir" -mindepth 1 -maxdepth 1 ! -name display ! -name display.lock -print -quit) ]] || die "Unexpected files in $gui_dir"
+    if [[ -e $gui_socket || -L $gui_socket ]]; then
+        [[ -S $gui_socket && ! -L $gui_socket && -O $gui_socket ]] || die 'Unsafe Weston socket.'
+    fi
+    if [[ -e $gui_socket.lock || -L $gui_socket.lock ]]; then
+        [[ -f $gui_socket.lock && ! -L $gui_socket.lock && -O $gui_socket.lock ]] || die 'Unsafe Weston lock file.'
+    fi
+}
+private_dir() {
+    local d=$1
+    if [[ ! -e $d && ! -L $d ]]; then mkdir -m 700 -- "$d"; fi
+    [[ -d $d && ! -L $d && -O $d && $(stat -c '%a' -- "$d") == 700 ]] || die "Unsafe runtime directory: $d"
+}
+parent_socket() {
+    local display=${WAYLAND_DISPLAY:-} runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
+    [[ -n $display ]] || die 'Launch from a Wayland desktop session (WAYLAND_DISPLAY is missing).'
+    if [[ $display == /* ]]; then parent_wayland=$display; else parent_wayland="$runtime/$display"; fi
+    [[ -S $parent_wayland && ! -L $parent_wayland && -O $parent_wayland ]] || die "Invalid host Wayland socket: $parent_wayland"
+}
+# Dedicated SELinux domain (CIL block podman_isolated) for wayland and KVM.
+selinux_type=podman_isolated.process
+selinux_socket_type=podman_isolated.wayland_socket
+wayland_container_path=/run/podman-wayland/wayland-0
+selinux_enabled() { [[ -e /sys/fs/selinux/enforce ]]; }
+# The kernel validates a context written to selinuxfs; no privileges needed.
+selinux_context_valid() {
+    [[ -w /sys/fs/selinux/context ]] || return 1
+    printf '%s' "$1" 2>/dev/null > /sys/fs/selinux/context
+}
+selinux_policy_installed() {
+    selinux_context_valid "system_u:system_r:$selinux_type:s0" &&
+        selinux_context_valid "system_u:object_r:$selinux_socket_type:s0"
+}
+selinux_policy_hint() {
+    printf 'Install the SELinux policy (udica package required):\n  %q --selinux-policy permissive > podman_isolated.cil\n  sudo semodule -i podman_isolated.cil /usr/share/udica/templates/base_container.cil /usr/share/udica/templates/net_container.cil\n' "$0" >&2
+}
+# Mutter recreates its socket at each login with the default label. Label only
+# this socket file, in a private (0700) runtime directory, for the dedicated
+# domain; isolated homes use a subordinate UID and also need o+w. Returns 1
+# with a warning instead of failing, so callers decide whether it is fatal.
+wayland_prepare() {
+    local src=$1 mode=$2 dir type
+    [[ $src == /* && $src != *:* && $src != *$'\n'* ]] || { warn "Unsupported Wayland socket path: $src"; return 1; }
+    dir=${src%/*}
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c '%a' -- "$dir") == 700 ]] || { warn "Wayland socket directory must be yours and private (0700): $dir"; return 1; }
+    [[ -S $src && ! -L $src && -O $src ]] || { warn "Wayland socket unavailable: $src (log into the desktop session first)."; return 1; }
+    if selinux_enabled; then
+        type=$(stat -c '%C' -- "$src" | cut -d: -f3)
+        if [[ $type != "$selinux_socket_type" ]]; then
+            if ! chcon -t "$selinux_socket_type" -- "$src"; then
+                warn "Cannot label $src as $selinux_socket_type."; selinux_policy_hint; return 1
+            fi
+        fi
+    fi
+    if [[ $mode == isolated && ! $(stat -c '%A' -- "$src") =~ w.$ ]]; then
+        chmod o+w -- "$src" || { warn 'Cannot grant socket access to the isolated container UID.'; return 1; }
+    fi
+}
+wayland_labels() {
+    wl_source=$(get_label gui-wayland-source)
+    wl_mode=$(get_label home-mode)
+    [[ $wl_mode == shared ]] || wl_mode=isolated
+}
+# Host-side preparation before any start of a managed container.
+prepare_start() {
+    [[ $(get_label gui) == wayland ]] || return 0
+    wayland_labels
+    wayland_prepare "$wl_source" "$wl_mode" || die "Wayland socket not ready; $name was not started."
+}
+start_managed() {
+    prepare_start
+    "${pod[@]}" start "$name" >/dev/null || die "Failed to start $name"
+}
+# A running container keeps the socket inode it was started with: detect a
+# new login session, and refresh the label/permission for the current one.
+refresh_running() {
+    [[ $(get_label gui) == wayland ]] || return 0
+    local host_id ctr_id
+    wayland_labels
+    wayland_prepare "$wl_source" "$wl_mode" || return 0
+    host_id=$(stat -L -c '%d:%i' -- "$wl_source")
+    ctr_id=$("${pod[@]}" exec "$name" stat -L -c '%d:%i' "$wayland_container_path" 2>/dev/null || true)
+    if [[ -n $ctr_id && $ctr_id != "$host_id" ]]; then
+        warn "The desktop session changed after $name started; GUI apps cannot connect. Run: $0 --restart $name"
+    fi
+}
+weston_start() {
+    local backend renderer weston_path weston_help i cid podbin old_socket current_socket
+    local -a weston_args env_args
+    command -v weston >/dev/null || die 'Install Weston on the host: install the weston package'
+    command -v systemd-run >/dev/null || die 'systemd-run is required.'
+    prepare_gui_dir
+    if systemctl --user is-active --quiet "$gui_unit"; then
+        [[ -S $gui_socket ]] || die "Weston service is active without a socket: $gui_unit"
+        return
+    fi
+    # Let libwayland handle a stale socket/lock using its locking protocol.
+    old_socket=$(stat -c '%i:%z' -- "$gui_socket" 2>/dev/null || true)
+    local runtime="${XDG_RUNTIME_DIR:-/run/user/$UID}"
+    [[ $runtime == /* && -d $runtime && -O $runtime && ! -L $runtime && $(stat -c '%a' -- "$runtime") == 700 ]] || die 'No trusted user runtime directory.'
+    env_args=("XDG_RUNTIME_DIR=$runtime")
+    if [[ $gui == isolated ]]; then
+        parent_socket
+        backend=wayland
+        env_args+=("WAYLAND_DISPLAY=$parent_wayland")
+    else
+        backend=headless
+    fi
+    weston_path=$(command -v weston)
+    weston_help=$("$weston_path" --help 2>&1 || true)
+    renderer=$gui_renderer
+    # Headless must actually render. Older Weston can default to no renderer.
+    # Pixman is a reliable default for headless composition, independent of
+    # the application GPU; choose --gui-renderer gl for accelerated composition.
+    if [[ $backend == headless && $renderer == auto ]]; then renderer=pixman; fi
+    weston_args=(--no-config --idle-time=0 "--socket=$gui_socket"
+                 "--width=${gui_size%x*}" "--height=${gui_size#*x}")
+    if [[ $weston_help == *--renderer* ]]; then
+        weston_args+=("--backend=$backend" --shell=kiosk)
+        if [[ $renderer != auto ]]; then weston_args+=("--renderer=$renderer"); fi
+    else
+        weston_args+=("--backend=$backend-backend.so" --shell=kiosk-shell.so)
+        if [[ $renderer == pixman ]]; then weston_args+=(--use-pixman)
+        elif [[ $renderer == gl && $backend == headless ]]; then weston_args+=(--use-gl)
+        fi
+    fi
+    cid=$("${pod[@]}" inspect --format '{{.Id}}' "$name")
+    [[ $cid =~ ^[0-9a-f]{64}$ ]] || die 'Invalid container ID.'
+    podbin=$(command -v podman)
+    # No desktop shell / host launcher, config, debug, Xwayland or host D-Bus.
+    # Absolute WAYLAND_DISPLAY connects only Weston itself to Mutter.
+    if ! systemd-run --user --collect --unit="$gui_unit" --property=Type=exec \
+        --property=UMask=0077 --property=NoNewPrivileges=yes \
+        /usr/bin/env -u WAYLAND_SOCKET -u WAYLAND_DISPLAY -u DISPLAY \
+        -u DBUS_SESSION_BUS_ADDRESS -u SSH_AUTH_SOCK "${env_args[@]}" \
+        /bin/bash -c '
+            cid=$1; podbin=$2; shift 2
+            "$@" & compositor=$!
+            "$podbin" --remote=false --default-mounts-file=/dev/null wait --condition=stopped "$cid" >/dev/null & watcher=$!
+            cleanup() { kill "$compositor" "$watcher" 2>/dev/null || true; wait "$compositor" "$watcher" 2>/dev/null || true; }
+            trap cleanup EXIT
+            trap "exit 0" TERM INT HUP
+            # Either the container stops or the compositor exits. Never leave
+            # Weston running just because Podman was stopped outside this script.
+            rc=0; wait -n "$compositor" "$watcher" || rc=$?
+            exit "$rc"
+        ' weston-supervisor "$cid" "$podbin" "$weston_path" "${weston_args[@]}" >/dev/null; then
+        die "Cannot start Weston: journalctl --user -u $gui_unit"
+    fi
+    for ((i=0;i<100;i++)); do
+        systemctl --user is-active --quiet "$gui_unit" || break
+        if [[ -S $gui_socket ]]; then
+            current_socket=$(stat -c '%i:%z' -- "$gui_socket" 2>/dev/null || true)
+            if [[ -n $current_socket && $current_socket != "$old_socket" ]]; then return; fi
+        fi
+        sleep 0.1
+    done
+    systemctl --user stop "$gui_unit" || true
+    die "Weston failed to create its socket. Inspect: journalctl --user -u $gui_unit"
+}
+weston_stop() {
+    setup_gui_paths
+    if systemctl --user is-active --quiet "$gui_unit"; then
+        systemctl --user stop "$gui_unit" || die "Could not stop $gui_unit"
+    fi
+}
+# Label only the dedicated socket, before making it available to clients.
+activate_weston() {
+    [[ $gui == isolated || $gui == headless ]] || die 'Weston requires isolated or headless GUI mode.'
+    setup_gui_paths
+    [[ $(get_label gui-source) == "$gui_dir" ]] || die 'Legacy GUI mount: recreate the container to use on-demand Weston.'
+    running || die "Start the container first: podman start $name"
+    weston_start
+    local mountlabel
+    mountlabel=$("${pod[@]}" inspect --format '{{.MountLabel}}' "$name")
+    if [[ -n $mountlabel && $mountlabel != '<no value>' ]]; then
+        if ! chcon -- "$mountlabel" "$gui_socket"; then weston_stop; die 'Cannot relabel the dedicated Weston socket; no SELinux bypass applied.'; fi
+    fi
+    if ! chmod 666 -- "$gui_socket"; then weston_stop; die 'Cannot set dedicated socket permissions.'; fi
+    if ! check_gui; then weston_stop; die 'Weston GUI validation failed; inspect SELinux AVCs and journal.'; fi
+    printf 'GUI ready: %s (%s)\n' "$name" "$gui"
+}
+check_gui() {
+    [[ $gui == isolated || $gui == headless ]] || return 0
+    setup_gui_paths
+    systemctl --user is-active --quiet "$gui_unit" || return 1
+    if ! "${pod[@]}" exec "$name" /bin/sh -c 'test -S "$WAYLAND_DISPLAY" && test -w "$WAYLAND_DISPLAY" && test -d "$XDG_RUNTIME_DIR" && test -w "$XDG_RUNTIME_DIR"'; then
+        warn 'GUI socket/runtime directory is not accessible; check UID mapping, socket permissions and SELinux.'
+        return 1
+    fi
+    if "${pod[@]}" exec "$name" /bin/sh -c 'command -v wayland-info >/dev/null'; then
+        if ! "${pod[@]}" exec "$name" /bin/sh -c 'wayland-info >/dev/null'; then
+            warn 'Wayland protocol connection failed. Check SELinux AVCs and Weston journal.'
+            return 1
+        fi
+    else
+        warn 'Only socket permissions checked. Install wayland-utils to verify the real Wayland connection.'
+    fi
+}
+# Direct Mutter connection: the host opens exactly one connected Unix socket,
+# then hands it to the application, not a listening socket or a directory.
+native_run() {
+    (( $# >= 3 )) || die '--gui-run NAME COMMAND [ARG...]'
+    name=$2; shift 2; validate_name "$name"; local_engine
+    [[ $(get_label gui) == native ]] || die 'Container was not created in native GUI mode.'
+    running || die "Start the container first: podman start $name"
+    parent_socket
+    command -v python3 >/dev/null || die 'Install python3 on the host.'
+    [[ $("${pod[@]}" exec --help) == *--preserve-fd* ]] || die 'Podman exec lacks file descriptor passing.'
+    warn 'Native GUI exposes the Mutter protocol; compositor sees the host connection identity.'
+    if command -v getenforce >/dev/null && [[ $(getenforce) == Enforcing ]]; then
+        warn 'SELinux is enforcing: the inherited socket is normally revoked in container_t. Prefer --gui waypipe.'
+    fi
+    exec python3 -c '
+import os, socket, sys
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(sys.argv[1])
+fd = sock.detach()
+if fd != 3:
+    os.dup2(fd, 3, inheritable=True)
+    os.close(fd)
+else:
+    os.set_inheritable(3, True)
+os.execvp(sys.argv[2], sys.argv[2:])
+' "$parent_wayland" "${pod[@]}" exec -i --preserve-fds=1 --env=WAYLAND_SOCKET=3 --env=GDK_BACKEND=wayland --env=QT_QPA_PLATFORM=wayland "$name" "$@"
+}
+gui_run() {
+    (( $# >= 3 )) || die '--gui-run NAME COMMAND [ARG...]'
+    name=$2; validate_name "$name"; local_engine
+    "${pod[@]}" container exists "$name" || die "Container not found: $name"
+    case $(get_label gui) in
+        native) native_run "$@";;
+        waypipe) waypipe_run "$@";;
+        wayland) wayland_run "$@";;
+        *) die 'Container was not created in native, waypipe or wayland GUI mode.';;
+    esac
+}
+# Wayland mode: the socket is already mounted; this is only a host shortcut.
+wayland_run() {
+    name=$2; shift 2
+    if running; then refresh_running; else start_managed; fi
+    local -a tty=(-i)
+    if [[ -t 0 && -t 1 ]]; then tty+=(-t); fi
+    exec "${pod[@]}" exec "${tty[@]}" "$name" "$@"
+}
+# Container side of a waypipe session. Stdout is the waypipe byte stream: only
+# socat may write to it. Asynchronous commands get /dev/null as stdin, so the
+# real stdin is handed to socat through fd 3. The waypipe server runs in the
+# background so that TERM from the host cleanup is handled immediately.
+waypipe_server_code() {
+    cat <<'WAYPIPE_SERVER'
+set -eu
+umask 077
+token=$1; shift
+case $token in ''|*[!A-Za-z0-9]*) echo 'Invalid waypipe session token.' >&2; exit 2;; esac
+command -v waypipe >/dev/null && command -v socat >/dev/null || { echo 'waypipe and socat are required in the container.' >&2; exit 127; }
+[ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ ! -L "$XDG_RUNTIME_DIR" ] && [ -O "$XDG_RUNTIME_DIR" ] || { echo 'Container runtime directory unavailable.' >&2; exit 1; }
+d="$XDG_RUNTIME_DIR/waypipe.$token"
+s="$d/link.sock"
+mkdir -m 700 "$d"
+sp=; wp=
+cleanup() {
+    [ -z "$wp" ] || kill "$wp" 2>/dev/null || true
+    [ -z "$sp" ] || kill "$sp" 2>/dev/null || true
+    rm -rf -- "$d"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+exec 3<&0 0</dev/null
+socat UNIX-LISTEN:"$s" STDIO <&3 3<&- &
+sp=$!
+exec 3<&- 1>&2
+i=0
+while [ ! -S "$s" ]; do
+    kill -0 "$sp" 2>/dev/null || { echo 'socat exited early.' >&2; exit 1; }
+    i=$((i + 1)); [ "$i" -le 200 ] || { echo 'socat did not create its socket.' >&2; exit 1; }
+    sleep 0.05
+done
+waypipe --oneshot --no-gpu --compress none --socket "$s" server -- "$@" &
+wp=$!
+printf '%s\n' "$$" > "$d/pid"
+rc=0; wait "$wp" || rc=$?
+wp=
+exit "$rc"
+WAYPIPE_SERVER
+}
+# Waypipe: the host client talks to Mutter; the container gets only a byte
+# stream over the podman exec stdio channel (as SSHFS does). No host socket or
+# file descriptor enters the container, so SELinux keeps container_t.
+waypipe_run() {
+    (( $# >= 3 )) || die '--gui-run NAME COMMAND [ARG...]'
+    name=$2; shift 2; validate_name "$name"; local_engine
+    [[ $(get_label gui) == waypipe ]] || die 'Container was not created in waypipe GUI mode.'
+    running || die "Start the container first: podman start $name"
+    parent_socket
+    command -v waypipe >/dev/null || die 'Install waypipe on the host.'
+    command -v python3 >/dev/null || die 'Install python3 on the host.'
+    "${pod[@]}" exec "$name" /bin/sh -c 'command -v waypipe >/dev/null && command -v socat >/dev/null' \
+        || die 'waypipe and socat are missing in the container. Install them with --root-run (requires --packages) or recreate with --gui waypipe.'
+    local host_ver ctr_ver runtime base i rc=0
+    host_ver=$(waypipe --version 2>/dev/null | head -n 1 || true)
+    ctr_ver=$("${pod[@]}" exec "$name" waypipe --version 2>/dev/null | head -n 1 || true)
+    if [[ $host_ver != "$ctr_ver" ]]; then
+        warn "waypipe versions differ (host: ${host_ver:-unknown}, container: ${ctr_ver:-unknown}). Use matching versions if the connection fails."
+    fi
+    runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
+    [[ $runtime == /* && -d $runtime && -O $runtime && ! -L $runtime && $(stat -c '%a' -- "$runtime") == 700 ]] || die 'No trusted user runtime directory.'
+    base="$runtime/podman-isolated-waypipe"
+    private_dir "$base"
+    wp_session=$(mktemp -d "$base/session.XXXXXXXX") || die 'Cannot create waypipe session directory.'
+    wp_token=${wp_session##*.}
+    [[ $wp_token =~ ^[A-Za-z0-9]+$ ]] || die 'Unexpected waypipe session token.'
+    wp_sock="$wp_session/client.sock"
+    (( $(LC_ALL=C printf '%s' "$wp_sock" | wc -c) < 108 )) || die 'Waypipe socket path is too long.'
+    wp_client=; wp_bridge=
+    waypipe_cleanup() {
+        local p
+        # podman exec clients do not stop exec sessions: end the container side
+        # first (it stops the application), then the local bridge and client.
+        "${pod[@]}" exec "$name" /bin/sh -c 'f="$XDG_RUNTIME_DIR/waypipe.$1/pid"; if [ -f "$f" ]; then kill "$(cat "$f")" 2>/dev/null; fi; exit 0' sh "$wp_token" >/dev/null 2>&1 || true
+        for p in "$wp_bridge" "$wp_client"; do
+            if [[ -n $p ]]; then kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi
+        done
+        rm -f -- "$wp_sock"; rmdir -- "$wp_session" 2>/dev/null || true
+    }
+    trap waypipe_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    # Only the host-side waypipe client connects to Mutter.
+    env -u WAYLAND_SOCKET -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u SSH_AUTH_SOCK \
+        "WAYLAND_DISPLAY=$parent_wayland" \
+        waypipe --oneshot --no-gpu --compress none --socket "$wp_sock" client &
+    wp_client=$!
+    for ((i=0;i<200;i++)); do
+        [[ -S $wp_sock ]] && break
+        kill -0 "$wp_client" 2>/dev/null || die 'The host waypipe client exited early.'
+        sleep 0.05
+    done
+    [[ -S $wp_sock ]] || die 'The host waypipe client did not create its socket.'
+    # Connect to the client socket, then make it podman's stdin and stdout.
+    python3 -c '
+import os, socket, sys
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(sys.argv[1])
+fd = sock.detach()
+os.dup2(fd, 0)
+os.dup2(fd, 1)
+if fd > 1:
+    os.close(fd)
+os.execvp(sys.argv[2], sys.argv[2:])
+' "$wp_sock" "${pod[@]}" exec -i "$name" /bin/sh -c "$(waypipe_server_code)" sh "$wp_token" "$@" &
+    wp_bridge=$!
+    # The wait builtin lets INT/TERM traps run immediately.
+    wait "$wp_bridge" || rc=$?
+    wp_bridge=
+    return "$rc"
+}
+# Native podman start reads mounts.conf again on supported releases.
+# Never change a user's global defaults implicitly.
+warn_native_mounts() {
+    local cfg="$HOME/.config/containers/mounts.conf"
+    if [[ ! -f $cfg || ! -r $cfg || -L $cfg ]] || grep -qE '^[[:space:]]*[^#[:space:]]' "$cfg"; then
+        warn "Raw podman start may add automatic host mounts. Review and use an empty $cfg for native starts (affects all your rootless containers)."
+        warn 'Until then, use podman --default-mounts-file=/dev/null start NAME or this script --start.'
+    fi
+}
+# SSHFS uses a private host-side wrapper instead of ssh. The SFTP server is
+# executed as the development UID, over stdin/stdout, without TCP or a daemon.
+mount_paths() {
+    local host_home
+    host_home=$(realpath -e -- "$HOME")
+    mount_base="$host_home/podman-mounts"
+    mount_dir="$mount_base/$name"
+}
+mount_type() { findmnt -rn --nocanonicalize -M "$mount_dir" -o FSTYPE 2>/dev/null || true; }
+unmount_home() {
+    mount_paths
+    local type
+    type=$(mount_type)
+    [[ -n $type ]] || return 0
+    [[ $type == fuse.sshfs ]] || die "Refusing to unmount a non-SSHFS filesystem: $mount_dir"
+    [[ $(findmnt -rn --nocanonicalize -M "$mount_dir" -o SOURCE) == "podman-isolated:$(get_label home)" ]] || die "Unexpected SSHFS source at $mount_dir"
+    fusermount3 -u -- "$mount_dir" || die 'Unmount failed; close applications using the mount first.'
+}
+# Shared homes are already accessible locally; never start the container just
+# to browse them. Verify the recorded bind source and refuse symlinks.
+shared_home_path() {
+    local host_home base source
+    host_home=$(realpath -e -- "$HOME")
+    base="$host_home/podman-home"
+    mount_dir="$base/$name"
+    source=$(get_label home-source)
+    [[ $source == "$mount_dir" && $(get_label home) == "/home/$name" ]] || die 'Shared home path changed or is invalid.'
+    [[ -d $base && ! -L $base && -O $base && -d $mount_dir && ! -L $mount_dir && -O $mount_dir ]] || die 'Shared home is missing, symlinked or not owned by you.'
+    [[ -r $mount_dir && -w $mount_dir && -x $mount_dir ]] || die 'Shared home is not accessible; inspect its permissions.'
+}
+open_home() {
+    command -v nautilus >/dev/null || die 'Nautilus not found; open the directory manually.'
+    nautilus "$mount_dir" >/dev/null 2>&1 &
+}
+mount_home() {
+    local home user cid sftp wrapper runtime podbin type
+    home=$(get_label home); user=$(get_label user)
+    [[ $home == "/home/$name" && $user == 1000:1000 ]] || die 'SSHFS is available only for new non-root isolated containers.'
+    command -v sshfs >/dev/null || die 'Install fuse-sshfs on the host.'
+    command -v fusermount3 >/dev/null || die 'Install fuse3 on the host.'
+    mount_paths
+    type=$(mount_type)
+    if [[ -n $type ]]; then
+        [[ $type == fuse.sshfs && $(findmnt -rn --nocanonicalize -M "$mount_dir" -o SOURCE) == "podman-isolated:$home" ]] || die "Unexpected mount at $mount_dir"
+        return
+    fi
+    private_dir "$mount_base"; private_dir "$mount_dir"
+    [[ -z $(find "$mount_dir" -mindepth 1 -maxdepth 1 -print -quit) ]] || die 'Mount point is not empty.'
+    sftp=$("${pod[@]}" exec --user "$user" "$name" /bin/sh -c 'for p in /usr/libexec/openssh/sftp-server /usr/lib/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/sftp-server; do if [ -x "$p" ]; then printf "%s\n" "$p"; exit 0; fi; done; exit 1') || die 'Install sftp-server in the container (Fedora: openssh-server; Debian/Ubuntu: openssh-sftp-server). Use --root.'
+    case $sftp in /usr/libexec/openssh/sftp-server|/usr/lib/openssh/sftp-server|/usr/lib/ssh/sftp-server|/usr/libexec/sftp-server) ;; *) die 'Unexpected SFTP server path.';; esac
+    cid=$("${pod[@]}" inspect --format '{{.Id}}' "$name")
+    [[ $cid =~ ^[0-9a-f]{64}$ ]] || die 'Invalid container ID.'
+    runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
+    [[ $runtime == /* && -d $runtime && -O $runtime && ! -L $runtime && $(stat -c '%a' "$runtime") == 700 && ! $runtime =~ [[:space:]] ]] || die 'Unsafe runtime directory.'
+    private_dir "$runtime/podman-isolated-sshfs"
+    wrapper=$(mktemp "$runtime/podman-isolated-sshfs/sftp.XXXXXXXX")
+    podbin=$(command -v podman)
+    # Bash quoting applies to trusted host values only; sshfs arguments are ignored.
+    printf '#!/usr/bin/env bash\nexec %q --remote=false --default-mounts-file=/dev/null exec -i --user %q %q %q -d %q\n' "$podbin" "$user" "$cid" "$sftp" "$home" >"$wrapper"
+    chmod 700 "$wrapper"
+    # The source name is constant except for the validated container name.
+    # No allow_other, no executable/suid/device files through the FUSE view.
+    if ! sshfs "podman-isolated:$home" "$mount_dir" -o "ssh_command=$wrapper" -o idmap=user,default_permissions,nosuid,nodev,noexec; then
+        rm -f -- "$wrapper"
+        die 'SSHFS mount failed.'
+    fi
+    # No reconnect option: the wrapper is needed only for initial connection.
+    rm -f -- "$wrapper"
+    printf 'Mounted: %s\n' "$mount_dir"
+}
+# Shell selection for management, including older containers without a shell label.
+select_session_shell() {
+    local selected
+    selected=$(get_label shell)
+    case $selected in
+        /bin/bash|/bin/sh) session_shell=$selected;;
+        ''|'<no value>')
+            session_shell=$("${pod[@]}" exec "$name" /bin/sh -c 'if [ -x /bin/bash ]; then printf /bin/bash; else printf /bin/sh; fi') || die 'Cannot detect container shell.';;
+        *) die 'Invalid shell label.';;
+    esac
+    case $session_shell in /bin/bash|/bin/sh) ;; *) die 'Invalid shell detected.';; esac
+    "${pod[@]}" exec "$name" /bin/sh -c 'test -x "$1"' sh "$session_shell" || die "Configured shell is missing: $session_shell"
+}
+# Append a guarded marker to startup files, without evaluating their contents.
+# Write as the actual account owner, with no host-side root or chmod of existing
+# files. Skip links/non-regular files instead of following them.
+configure_prompt_for_user() {
+    local account=$1 account_home=$2
+    "${pod[@]}" exec -i --user "$account" --workdir / --env "HOME=$account_home" "$name" /bin/sh -s <<'PROMPT_SETUP'
+set -eu
+umask 077
+[ -d "$HOME" ] && [ -w "$HOME" ] || exit 1
+marker='# >>> podman-isolated prompt >>>'
+gui_marker='# >>> podman-isolated wayland >>>'
+# Each block has its own marker, so --setup-shell adds new blocks to old files.
+append_block() {
+    f=$1; m=$2
+    if [ -e "$f" ] || [ -L "$f" ]; then
+        if [ -L "$f" ] || [ ! -f "$f" ] || [ ! -O "$f" ] || [ "$(stat -c %h "$f")" != 1 ] || [ ! -w "$f" ]; then
+            printf 'Skipping unsafe or unwritable shell file: %s\n' "$f" >&2
+            return 1
+        fi
+        if grep -Fqx "$m" "$f"; then return 0; fi
+    fi
+    printf '\n' >> "$f" || return 1
+    if [ "$m" = "$gui_marker" ]; then
+        cat >> "$f" <<'GUI_BLOCK'
+# >>> podman-isolated wayland >>>
+# Terminal integrations may pass the host's WAYLAND_DISPLAY/XDG_RUNTIME_DIR, or
+# a login may clear them: fall back to the socket mounted by airtight-box.
+if [ -S /run/podman-wayland/wayland-0 ]; then
+    case ${WAYLAND_DISPLAY:-} in
+        '') _pi_wl= ;;
+        /*) _pi_wl=$WAYLAND_DISPLAY ;;
+        *) _pi_wl=${XDG_RUNTIME_DIR:-/nonexistent}/$WAYLAND_DISPLAY ;;
+    esac
+    if [ -z "$_pi_wl" ] || [ ! -S "$_pi_wl" ]; then
+        export WAYLAND_DISPLAY=/run/podman-wayland/wayland-0 GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland
+        if [ -d /run/podman-runtime/user ] && [ -O /run/podman-runtime/user ]; then
+            export XDG_RUNTIME_DIR=/run/podman-runtime/user
+        fi
+    fi
+    unset _pi_wl
+fi
+# <<< podman-isolated wayland <<<
+GUI_BLOCK
+        return
+    fi
+    cat >> "$f" <<'PROMPT_BLOCK'
+# >>> podman-isolated prompt >>>
+# Only interactive shells inside a Podman container; no host prompt changes.
+case $- in
+    *i*)
+        if [ "${PODMAN_ISOLATED_CONTAINER:-}" = 1 ] || [ -f /run/.containerenv ]; then
+            if [ -n "${BASH_VERSION:-}" ]; then
+                case ${PS1-} in
+                    *📦*) ;;
+                    ''|'\s-\v\$ '|'\s-\v\$') PS1='📦 [\u@\h \W]\$ ' ;;
+                    *) PS1="📦 $PS1" ;;
+                esac
+            fi
+        fi;;
+esac
+# <<< podman-isolated prompt <<<
+PROMPT_BLOCK
+}
+append_prompt() { append_block "$1" "$marker" && append_block "$1" "$gui_marker"; }
+# Bash interactive non-login shell reads .bashrc. Login shells read the first
+# existing file in this list. Don't create a .bash_profile that shadows .profile.
+status=0
+append_prompt "$HOME/.bashrc" || status=1
+login_file=
+for f in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+    if [ -e "$f" ] || [ -L "$f" ]; then login_file=$f; break; fi
+done
+if [ -n "$login_file" ]; then
+    append_prompt "$login_file" || status=1
+else
+    # Source the existing .bashrc for Bash login shells, without shadowing a
+    # previously existing login file. Do not source anything during setup.
+    if [ "$status" -eq 0 ]; then
+        (set -C; printf '%s\n' '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"' > "$HOME/.bash_profile") || status=1
+    fi
+fi
+exit "$status"
+PROMPT_SETUP
+}
+setup_shell_prompt() {
+    local home account failed=0
+    select_session_shell
+    if [[ $session_shell != /bin/bash ]]; then
+        printf 'Shell: %s (managed sessions use a simple container prompt).\n' "$session_shell"
+        return
+    fi
+    home=$(get_label home); account=$(get_label user)
+    [[ $home == "/home/$name" && $account == 1000:1000 ]] || die 'Prompt setup requires a container with a labelled development account.'
+    configure_prompt_for_user "$account" "$home" || { warn 'Development prompt setup incomplete; review startup file permissions.'; failed=1; }
+    configure_prompt_for_user 0:0 /root || { warn 'Administrative prompt setup incomplete; review startup file permissions.'; failed=1; }
+    if (( failed )); then return 1; fi
+    printf 'Shell: %s; container prompt configured.\n' "$session_shell"
+}
+enter_shell() {
+    local op=$1 prompt
+    select_session_shell
+    if [[ $session_shell == /bin/bash ]]; then
+        prompt='📦 [\u@\h \W]\$ '
+    elif [[ $op == --root ]]; then
+        prompt='📦 # '
+    else
+        prompt='📦 $ '
+    fi
+    local -a opts=(--env "SHELL=$session_shell" --env PODMAN_ISOLATED_CONTAINER=1 --env "PS1=$prompt")
+    if [[ $op == --root ]]; then
+        opts+=(--user 0:0 --env HOME=/root --env USER=root --env LOGNAME=root --workdir /root)
+    fi
+    exec "${pod[@]}" exec -it "${opts[@]}" "$name" "$session_shell" -i
+}
+manage() {
+    local op=$1
+    (( $# == 2 )) || die "$op requires exactly one container name."
+    name=$2; validate_name "$name"; local_engine
+    "${pod[@]}" container exists "$name" || die "Container not found: $name"
+    local home_mode
+    home_mode=$(get_label home-mode)
+    case $home_mode in
+        ''|'<no value>') home_mode=isolated;; # Legacy containers retain behavior.
+        isolated|shared) ;;
+        *) die 'Invalid home mode label.';;
+    esac
+    if [[ $home_mode == shared ]]; then
+        case $op in
+            --mount|--browse)
+                shared_home_path
+                printf 'Shared home: %s\n' "$mount_dir"
+                if [[ $op == --browse ]]; then open_home; fi
+                return;;
+            --unmount) printf 'Shared home is a direct directory; no SSHFS mount to unmount.\n'; return;;
+        esac
+    fi
+    if [[ $op == --unmount ]]; then unmount_home; return; fi
+    gui=$(get_label gui)
+    [[ -n $gui && $gui != '<no value>' ]] || gui=none
+    case $gui in none|native|waypipe|wayland|isolated|headless) ;; *) die 'Invalid GUI label.';; esac
+    gui_size=$(get_label gui-size); gui_renderer=$(get_label gui-renderer)
+    case $op in
+        --stop|--restart)
+            if [[ $home_mode == isolated ]]; then unmount_home; fi
+            if running; then "${pod[@]}" stop "$name" >/dev/null; fi
+            if [[ $gui == isolated || $gui == headless ]]; then weston_stop; fi
+            if [[ $op == --stop ]]; then printf 'Stopped %s\n' "$name"; return; fi;;
+        --gui-start) activate_weston; return;;
+        --gui-stop)
+            [[ $gui == isolated || $gui == headless ]] || die 'No dedicated Weston compositor in this mode.'
+            weston_stop; printf 'GUI stopped: %s\n' "$name"; return;;
+        --gui-status)
+            printf 'Container: %s\nGUI: %s\nRunning: ' "$name" "$gui"
+            "${pod[@]}" inspect --format '{{.State.Running}}' "$name"
+            if [[ $gui == isolated || $gui == headless ]]; then
+                setup_gui_paths
+                if systemctl --user is-active --quiet "$gui_unit"; then
+                    systemctl --user status --no-pager "$gui_unit" || true
+                    if running; then check_gui; fi
+                else printf 'Weston: off (on demand)\n'; fi
+            elif [[ $gui == native ]]; then printf 'Mutter: connection per --gui-run invocation\n'
+            elif [[ $gui == waypipe ]]; then
+                printf 'Waypipe: one forwarded application per --gui-run invocation\n'
+                printf 'Host waypipe: %s\n' "$(waypipe --version 2>/dev/null | head -n 1 || echo missing)"
+                if running; then
+                    printf 'Container waypipe: %s\n' "$("${pod[@]}" exec "$name" /bin/sh -c 'waypipe --version 2>/dev/null | head -n 1 || echo missing')"
+                    printf 'Container socat: %s\n' "$("${pod[@]}" exec "$name" /bin/sh -c 'command -v socat || echo missing')"
+                fi
+            elif [[ $gui == wayland ]]; then
+                wayland_labels
+                printf 'Wayland socket: %s -> %s\n' "$wl_source" "$wayland_container_path"
+                if [[ -S $wl_source ]]; then
+                    if selinux_enabled; then printf 'Socket label: %s\n' "$(stat -c '%C' -- "$wl_source")"; fi
+                    if running; then refresh_running; fi
+                else
+                    printf 'Socket: missing (no desktop session)\n'
+                fi
+            fi
+            printf 'SELinux domain: %s\n' "$("${pod[@]}" inspect --format '{{.ProcessLabel}}' "$name")"
+            printf 'KVM: %s\n' "$(get_label kvm | sed 's/<no value>/false/')"
+            return;;
+    esac
+    if ! running; then
+        if [[ $gui == isolated || $gui == headless ]]; then
+            setup_gui_paths
+            [[ $(get_label gui-source) == "$gui_dir" ]] || die 'Legacy GUI mount: recreate container to enable native start.'
+        fi
+        start_managed
+    elif [[ $op == --enter || $op == --root ]]; then
+        refresh_running
+    fi
+    case $op in
+        --enter|--root) enter_shell "$op";;
+        --setup-shell) setup_shell_prompt; return;;
+        --mount|--browse)
+            mount_home
+            if [[ $op == --browse ]]; then
+                open_home
+            fi
+            return;;
+    esac
+    printf 'Running: %s\n' "$name"
+}
+
+# Bootstrap package manager and account normalization inside a disposable
+# root container. Only trusted base images are supported. No host files are
+# mounted and no existing home is touched, including an old /home/ubuntu.
+bootstrap_code() {
+    cat <<'BOOTSTRAP'
+set -eu
+u=$1; h=$2; requested=$3; profile=$4; gui=${5:-none}
+export HOME=/root LANG=C.UTF-8 LC_ALL=C.UTF-8
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+fail() { printf 'Bootstrap: %s\n' "$*" >&2; exit 1; }
+install_tools() {
+    if command -v apt-get >/dev/null; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        if [ "$1" = dev ]; then apt-get install -y --no-install-recommends passwd bash ca-certificates git curl wget unzip tar jq ripgrep fd-find findutils procps util-linux locales; else apt-get install -y --no-install-recommends passwd; fi
+    elif command -v dnf >/dev/null || command -v microdnf >/dev/null; then
+        pm=dnf; command -v dnf >/dev/null || pm=microdnf
+        if [ "$1" = dev ]; then
+            "$pm" install -y shadow-utils bash ca-certificates git curl wget unzip tar findutils procps-ng util-linux glibc-langpack-en
+            # Some RHEL-family base repositories omit these optional tools.
+            for package in jq ripgrep fd-find glibc-langpack-it; do
+                "$pm" install -y "$package" || printf 'Bootstrap: optional package unavailable: %s\n' "$package" >&2
+            done
+        else "$pm" install -y shadow-utils; fi
+    elif command -v apk >/dev/null; then
+        if [ "$1" = dev ]; then apk add --no-cache shadow bash ca-certificates git curl wget unzip tar jq ripgrep fd findutils procps util-linux; else apk add --no-cache shadow; fi
+    elif command -v pacman >/dev/null; then
+        # Arch must not perform partial upgrades.
+        if [ "$1" = dev ]; then pacman -Syu --noconfirm --needed shadow bash ca-certificates git curl wget unzip tar jq ripgrep fd findutils procps-ng util-linux; else pacman -Syu --noconfirm --needed shadow; fi
+    elif command -v zypper >/dev/null; then
+        if [ "$1" = dev ]; then zypper --non-interactive install --no-recommends shadow bash ca-certificates git curl wget unzip tar jq ripgrep findutils procps util-linux glibc-locale; else zypper --non-interactive install --no-recommends shadow; fi
+    else fail 'Unsupported package manager; use an image with shadow tools and --bootstrap minimal.'; fi
+}
+if [ "$profile" = dev ]; then install_tools dev
+elif ! command -v useradd >/dev/null || ! command -v usermod >/dev/null || ! command -v groupadd >/dev/null; then install_tools minimal; fi
+# Waypipe GUI mode: the stream relay needs waypipe and socat in the image.
+install_gui_tools() {
+    if command -v apt-get >/dev/null; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update && apt-get install -y --no-install-recommends waypipe socat
+    elif command -v dnf >/dev/null || command -v microdnf >/dev/null; then
+        pm=dnf; command -v dnf >/dev/null || pm=microdnf
+        "$pm" install -y waypipe socat
+    elif command -v apk >/dev/null; then apk add --no-cache waypipe socat
+    elif command -v pacman >/dev/null; then pacman -Syu --noconfirm --needed waypipe socat
+    elif command -v zypper >/dev/null; then zypper --non-interactive install --no-recommends waypipe socat
+    else return 1; fi
+}
+if [ "$gui" = waypipe ]; then
+    if ! command -v waypipe >/dev/null || ! command -v socat >/dev/null; then
+        install_gui_tools || printf 'Bootstrap: waypipe/socat installation failed.\n' >&2
+    fi
+    command -v waypipe >/dev/null && command -v socat >/dev/null || fail 'waypipe and socat are required for --gui waypipe (RHEL-family images may need EPEL, or use an image that provides them).'
+fi
+case "$requested" in
+    auto) if [ -x /bin/bash ]; then shell=/bin/bash; else shell=/bin/sh; fi;;
+    /bin/bash|/bin/sh) shell=$requested; [ -x "$shell" ] || fail "Shell not installed: $shell";;
+    *) fail 'Invalid shell';;
+esac
+# Preflight both name and numeric IDs before changing anything. Refuse
+# ambiguous IDs rather than deleting unrelated system accounts.
+count_uid=$(awk -F: '$3==1000 {n++} END {print n+0}' /etc/passwd)
+count_gid=$(awk -F: '$3==1000 {n++} END {print n+0}' /etc/group)
+[ "$count_uid" -le 1 ] && [ "$count_gid" -le 1 ] || fail 'Duplicate UID/GID 1000 in image.'
+awk -F: -v u="$u" '$1==u && $3!=1000 {bad=1} END {exit bad}' /etc/passwd || fail "Account $u has a different UID."
+awk -F: -v u="$u" '$1==u && $3!=1000 {bad=1} END {exit bad}' /etc/group || fail "Group $u has a different GID."
+old=$(awk -F: '$3==1000 {print $1}' /etc/passwd)
+grp=$(awk -F: '$3==1000 {print $1}' /etc/group)
+if [ -z "$grp" ]; then
+    groupadd -g 1000 "$u"
+elif [ "$grp" != "$u" ]; then
+    # Do not rename a shared primary group; keep the numeric mapping instead.
+    if awk -F: -v old="$old" '$4==1000 && $1!=old {found=1} END {exit !found}' /etc/passwd; then
+        printf 'Bootstrap: preserving shared primary group %s (1000).\n' "$grp" >&2
+    else groupmod -n "$u" "$grp"; fi
+fi
+if [ -z "$old" ]; then
+    useradd -M -N -u 1000 -g 1000 -d "$h" -s "$shell" -p '!' "$u"
+else
+    if [ "$old" != "$u" ]; then usermod -l "$u" "$old"; fi
+    # Do not move or recursively chown the former image home. Remove inherited
+    # supplemental memberships, such as Ubuntu's sudo group, and lock password.
+    usermod -g 1000 -G '' -d "$h" -s "$shell" -L "$u"
+fi
+awk -F: -v u="$u" -v h="$h" -v s="$shell" '$1==u && $3==1000 && $4==1000 && $6==h && $7==s {n++} END {exit !(n==1)}' /etc/passwd || fail 'Account validation failed.'
+# The private sudoers rule is never retained in a normal prepared image.
+rm -f -- /etc/sudoers.d/99-podman-isolated-maintenance
+# Ubuntu/Debian place administrative commands in /usr/sbin. No host PATH.
+printf 'Bootstrap complete: %s (1000:1000), %s, %s\n' "$u" "$h" "$shell" >&2
+BOOTSTRAP
+}
+# Capabilities are limited to package installation and user setup, and only
+# granted to the disposable administrative container, never the final user.
+bootstrap_caps=(--cap-drop=ALL --cap-add=CHOWN,DAC_OVERRIDE,FOWNER,FSETID,KILL,SETGID,SETUID,SETPCAP,SYS_CHROOT,SETFCAP,AUDIT_WRITE)
+bootstrap_network=pasta:--no-map-gw,--map-guest-addr,none,-t,none,-u,none,-T,none,-U,none
+bootstrap_env=(--env-host=false --http-proxy=false --unsetenv=DISPLAY --unsetenv=WAYLAND_DISPLAY --unsetenv=WAYLAND_SOCKET --unsetenv=DBUS_SESSION_BUS_ADDRESS --unsetenv=SSH_AUTH_SOCK --unsetenv=XDG_RUNTIME_DIR --env=HOME=/root --env=USER=root --env=LOGNAME=root --env=LANG=C.UTF-8 --env=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin)
+prepare_image() {
+    local source=$1 login=$2 dest_home=$3 requested=$4 profile=$5 gui_mode=${6:-none}
+    local temp="podman-isolated-bootstrap-$UID-$$-$RANDOM" cid tag
+    tag="localhost/podman-isolated/prepared:$(date +%s)-$$-$RANDOM"
+    printf 'Preparing account and base tools (%s) in %s\n' "$profile" "$source" >&2
+    cid=$("${pod[@]}" create --name "$temp" --pull=missing --runtime=crun --userns="$userns" --user=0:0 --passwd=false --network="$bootstrap_network" --pid=private --ipc=private --uts=private --cgroupns=private --security-opt=no-new-privileges --init "${bootstrap_caps[@]}" "${bootstrap_env[@]}" --image-volume=ignore --no-healthcheck --memory="$memory" --cpus="$cpus" --pids-limit="$pids" --workdir=/ --entrypoint=/bin/sh "$source" -c 'exec sleep infinity') || die 'Cannot create disposable bootstrap container.'
+    [[ $cid =~ ^[0-9a-f]{64}$ ]] || die "Unexpected bootstrap container ID: $cid"
+    # Fail closed, cleaning up only our exact temporary container. The final
+    # container and its home do not exist yet (or the home is unmodified).
+    trap '"${pod[@]}" rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    "${pod[@]}" start "$cid" >/dev/null || die 'Bootstrap start failed.'
+    bootstrap_code | "${pod[@]}" exec -i --user 0:0 --workdir / "$cid" /bin/sh -s -- "$login" "$dest_home" "$requested" "$profile" "$gui_mode" || die 'Image bootstrap failed. Original image and home retained.'
+    prepared_shell=$("${pod[@]}" exec "$cid" /bin/sh -c 'awk -F: -v u="$1" '\''$1==u {print $7}'\'' /etc/passwd' sh "$login") || die 'Cannot read normalized shell.'
+    case $prepared_shell in /bin/bash|/bin/sh) ;; *) die 'Invalid prepared shell.';; esac
+    "${pod[@]}" stop "$cid" >/dev/null || die 'Cannot stop bootstrap container.'
+    "${pod[@]}" commit --include-volumes=false --change 'USER 0:0' "$cid" "$tag" >/dev/null || die 'Cannot save prepared image.'
+    "${pod[@]}" rm "$cid" >/dev/null || die 'Cannot remove disposable bootstrap container.'
+    trap - EXIT INT TERM HUP
+    prepared_image=$tag
+    printf 'Prepared image: %s\n' "$prepared_image" >&2
+}
+root_run() {
+    (( $# >= 3 )) || die '--root-run NAME COMMAND [ARG...]'
+    name=$2; validate_name "$name"; shift 2; local_engine
+    "${pod[@]}" container exists "$name" || die 'Container not found.'
+    [[ $(get_label user) == 1000:1000 && $(get_label packages) == true ]] || die 'This operation requires a managed --packages container.'
+    if ! running; then start_managed; fi
+    local -a tty=(-i)
+    if [[ -t 0 && -t 1 ]]; then tty+=(-t); fi
+    exec "${pod[@]}" exec "${tty[@]}" --user 0:0 --env HOME=/root --env USER=root --env LOGNAME=root --env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --workdir /root "$name" "$@"
+}
+# Experimental direct OCI exec: no new container, no snapshot and no changes
+# to the permanent OCI configuration. Only this process and its descendants
+# start with NNP=false; rootless namespaces and the original seccomp profile
+# are supplied by crun. Fail closed if the runtime cannot honour the spec.
+sudo_session() (
+    (( $# == 2 )) || die '--sudo-session NAME'
+    name=$2; validate_name "$name"; local_engine
+    [[ -t 0 && -t 1 ]] || die 'Maintenance requires an interactive terminal.'
+    for tool in crun jq flock mktemp stty; do command -v "$tool" >/dev/null || die "Host dependency missing: $tool"; done
+    "${pod[@]}" container exists "$name" || die 'Container not found.'
+    [[ $(get_label user) == 1000:1000 && $(get_label packages) == true ]] || die 'Requires a managed --packages container.'
+    login=$(get_label login); home=$(get_label home)
+    [[ $login =~ ^[a-z_][a-z0-9_-]*$ && $login != root && $home == "/home/$name" ]] || die 'Invalid account labels.'
+    cid=$("${pod[@]}" inspect --format '{{.ID}}' "$name")
+    [[ $cid =~ ^[0-9a-f]{64}$ ]] || die 'Invalid container ID.'
+    [[ $("${pod[@]}" inspect --format '{{.OCIRuntime}}' "$cid") == crun ]] || die 'Requires the crun runtime.'
+    [[ $("${pod[@]}" inspect --format '{{.HostConfig.Privileged}}' "$cid") == false ]] || die 'Privileged containers are not supported.'
+    runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
+    [[ $runtime == /* && -d $runtime && -O $runtime && ! -L $runtime && $(stat -c %a -- "$runtime") == 700 ]] || die 'Unsafe host runtime directory.'
+    # Use a private lock directory. This prevents concurrent maintenance by
+    # this script, not independent Podman/Ptyxis clients; user must keep them closed.
+    lockdir="$runtime/podman-isolated-maintenance"
+    (umask 077; mkdir -p -- "$lockdir")
+    [[ -d $lockdir && ! -L $lockdir && -O $lockdir && $(stat -c %a -- "$lockdir") == 700 ]] || die 'Unsafe maintenance lock directory.'
+    exec {lockfd}>"$lockdir/$cid.lock"
+    flock -n "$lockfd" || die 'A maintenance session is already active.'
+    name=$cid # Pin all subsequent operations to the original container ID.
+    [[ $("${pod[@]}" inspect --format '{{.State.Running}}' "$cid") == false ]] || die "Stop the container and agents first: podman stop $2"
+    printf 'Maintenance of %s (original container, persistent system changes).\nClose all other terminals/agents. Do not start/exec this container concurrently.\nOnly execute trusted setup scripts. The container will stop on exit.\nContinue [y/N]? ' "$2" >&2
+    read -r answer; [[ $answer == y || $answer == Y ]] || die 'Maintenance cancelled.'
+    [[ $("${pod[@]}" inspect --format '{{.State.Running}}' "$cid") == false ]] || die 'Container state changed or cannot be verified; aborting.'
+    # Preserve the caller's terminal before direct OCI exec can switch it to raw mode.
+    host_tty_state=$(stty -g <&0) || die 'Cannot save host terminal settings.'
+    [[ -n $host_tty_state ]] || die 'Empty host terminal settings.'
+    dir=$(mktemp -d "$lockdir/session.XXXXXXXX")
+    started=0; rule_pending=0; rule=/etc/sudoers.d/99-podman-isolated-maintenance
+    security_check='awk -v nnp="$1" '\''/^NoNewPrivs:/ {n=($2==nnp)} /^Seccomp:/ {s=($2==2)} /^CapBnd:/ {b=($2=="00000000800000db")} /^Cap(Eff|Prm|Inh|Amb):/ {k++; if ($2 !~ /^0+$/) bad=1} END {exit !(n&&s&&b&&k==4&&!bad)}'\'' /proc/$$/status'
+    root_exec() {
+        "${pod[@]}" exec --user 0:0 --workdir / --env HOME=/root --env USER=root --env LOGNAME=root --env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$cid" "$@"
+    }
+    cleanup() {
+        rc=$?; trap - EXIT; trap '' INT TERM HUP
+        cleanup_failed=0
+        # Restore before printing diagnostics or running further Podman commands.
+        # Do not let a disconnected terminal prevent privileged-session cleanup.
+        if ! stty "$host_tty_state" <&0 2>/dev/null; then
+            warn 'Could not restore host terminal settings; use stty sane in the host terminal if needed.'
+        fi
+        # First stop ALL processes, including untracked crun exec descendants.
+        # Then start only the ordinary NNP-protected init to remove the rule.
+        if (( started )); then
+            if ! "${pod[@]}" stop "$cid" >/dev/null || [[ $("${pod[@]}" inspect --format '{{.State.Running}}' "$cid") != false ]]; then
+                warn "Cannot confirm stopped state; run podman stop $cid immediately."; cleanup_failed=1
+            fi
+            if (( rule_pending && ! cleanup_failed )); then
+                if "${pod[@]}" start "$cid" >/dev/null; then
+                    if ! root_exec /bin/sh -c 'rm -f -- "$1" && [ ! -e "$1" ] && [ ! -L "$1" ]' sh "$rule"; then
+                        warn 'Temporary sudoers rule cleanup failed.'; cleanup_failed=1
+                    fi
+                    if ! "${pod[@]}" exec --user 1000:1000 "$cid" /bin/sh -c "$security_check" sh 1; then
+                        warn 'Ordinary development process failed security validation after maintenance.'; cleanup_failed=1
+                    fi
+                else
+                    warn 'Could not restart the ordinary container for sudoers cleanup.'; cleanup_failed=1
+                fi
+                if ! "${pod[@]}" stop "$cid" >/dev/null || [[ $("${pod[@]}" inspect --format '{{.State.Running}}' "$cid") != false ]]; then
+                    warn 'Cannot confirm container stopped after cleanup.'; cleanup_failed=1
+                fi
+            fi
+            if (( cleanup_failed )); then
+                warn "Verify container is stopped. If necessary remove the temporary rule explicitly: airtight-box --root-run $original_name rm -f $rule"
+                rc=1
+            fi
+        fi
+        rm -f -- "$dir/config.json" "$dir/process.json"; rmdir -- "$dir" || true
+        if (( ! cleanup_failed && started )); then
+            printf '\nMaintenance closed. Original container retained and stopped; system and home changes persist (no rollback).\n'
+        fi
+        exit "$rc"
+    }
+    # Capture original display name for cleanup, which has no positional args.
+    original_name=$2
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    started=1
+    prepare_start
+    "${pod[@]}" start "$cid" >/dev/null || die 'Cannot start original container.'
+    label=$("${pod[@]}" inspect --format '{{.ProcessLabel}}' "$cid")
+    [[ $label != '<no value>' ]] || label=
+    if command -v getenforce >/dev/null && [[ $(getenforce) == Enforcing ]]; then
+        [[ $label =~ ^[^:]+:[^:]+:(container_t|podman_isolated\.process):s0(:c[0-9]+(,c[0-9]+)*)?$ ]] || die 'Missing or unexpected SELinux label.'
+    fi
+    # Baseline ordinary process. Do not expose a sudo shell if normal exec
+    # already lacks any of the intended restrictions.
+    "${pod[@]}" exec --user 1000:1000 "$cid" /bin/sh -c "$security_check" sh 1 || die 'Ordinary development process failed security preflight.'
+    root_exec /bin/sh -c 'test -x /bin/bash && awk -F: -v u="$1" -v h="$2" '\''$1==u && $3==1000 && $4==1000 && $6==h {n++} END {exit !(n==1)}'\'' /etc/passwd' sh "$login" "$home" || die 'Bash or development account missing.'
+    ns_code='for n in user pid mnt ipc uts net cgroup; do readlink "/proc/$$/ns/$n" || exit 1; done'
+    baseline_ns=$("${pod[@]}" exec --user 1000:1000 "$cid" /bin/sh -c "$ns_code") || die 'Cannot read ordinary process namespaces.'
+    baseline_cgroup=$("${pod[@]}" exec --user 1000:1000 "$cid" /bin/sh -c 'cat /proc/$$/cgroup') || die 'Cannot read ordinary process cgroup.'
+    [[ -n $baseline_ns && -n $baseline_cgroup ]] || die 'Empty namespace or cgroup baseline.'
+    # Rootless crun uses the user's runtime directory. Verify the exact ID and
+    # init PID against Podman, rather than searching arbitrary runtime trees.
+    crun_path=$(command -v crun)
+    state_root="$runtime/crun"
+    manager=$("${pod[@]}" info --format '{{.Host.CgroupManager}}')
+    case $manager in systemd|cgroupfs) ;; *) die 'Unsupported cgroup manager.';; esac
+    oci=("${pod[@]}" unshare "$crun_path" --root "$state_root" --cgroup-manager "$manager")
+    state=$("${oci[@]}" state "$cid") || die 'Cannot access crun state via Podman user namespace.'
+    pid=$("${pod[@]}" inspect --format '{{.State.Pid}}' "$cid")
+    jq -e --arg id "$cid" --arg pid "$pid" '.id==$id and .status=="running" and (.pid|tostring)==$pid' <<<"$state" >/dev/null || die 'Runtime state does not match Podman container.'
+    (umask 077; "${pod[@]}" unshare cat "$state_root/$cid/config.json" > "$dir/config.json") || die 'Cannot read runtime OCI configuration.'
+    # Verify seccomp, NNP and the exact bounding set. Do not widen any caps.
+    jq -e --arg label "$label" '
+        .process.noNewPrivileges == true and .process.user.uid == 1000 and .process.user.gid == 1000 and
+        (.process.selinuxLabel // "") == $label and (.linux.seccomp | type == "object") and
+        (.process.capabilities.bounding | sort) == (["CAP_CHOWN","CAP_DAC_OVERRIDE","CAP_FOWNER","CAP_FSETID","CAP_SETUID","CAP_SETGID","CAP_SETFCAP"] | sort)
+    ' "$dir/config.json" >/dev/null || die 'Runtime configuration does not match the restricted --packages profile.'
+    tty_rows=0; tty_cols=0
+    make_process() {
+        # Copy the existing process descriptor, preserving rlimits, labels and
+        # other OCI attributes. Use a clean environment and no effective caps;
+        # keep only the container's own GUI variables (socket already mounted).
+        (umask 077; jq --arg code "$1" --arg login "$login" --arg home "$home" --arg label "$label" --arg ns "$baseline_ns" --arg cg "$baseline_cgroup" --arg term "${TERM:-xterm-256color}" --arg prompt '📦 [MAINTENANCE \u@\h \W]\$ ' --argjson tty "$2" --argjson rows "$tty_rows" --argjson cols "$tty_cols" '
+          .process | .noNewPrivileges=false | .terminal=$tty | .cwd=$home |
+          (if $tty then .consoleSize={height:$rows,width:$cols} else del(.consoleSize) end) |
+          .args=["/bin/sh","-c",$code,"sh",$label,$ns,$cg] |
+          .capabilities.effective=[] | .capabilities.permitted=[] | .capabilities.inheritable=[] | .capabilities.ambient=[] |
+          .env=(["HOME="+$home,"USER="+$login,"LOGNAME="+$login,"SHELL=/bin/bash","LANG=C.UTF-8","PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin","TERM="+$term,"PS1="+$prompt,"PODMAN_ISOLATED_CONTAINER=1"]
+                + [.env[]? | select(test("^(WAYLAND_DISPLAY|XDG_RUNTIME_DIR|GDK_BACKEND|QT_QPA_PLATFORM)=[A-Za-z0-9_/.-]*$"))])
+        ' "$dir/config.json" > "$dir/process.json")
+    }
+    preflight='set -eu
+[ "$(id -u)" = 1000 ] && [ "$(id -g)" = 1000 ] || exit 1
+'"( set -- 0; $security_check )"'
+if [ -n "$1" ]; then [ "$(tr -d "\000" </proc/$$/attr/current)" = "$1" ] || exit 1; fi
+[ "$(for n in user pid mnt ipc uts net cgroup; do readlink "/proc/$$/ns/$n" || exit 1; done)" = "$2" ] || { echo "Namespace mismatch." >&2; exit 1; }
+[ "$(cat /proc/$$/cgroup)" = "$3" ] || { echo "Cgroup mismatch." >&2; exit 1; }'
+    # Test the actual direct exec before touching sudoers or installing sudo.
+    make_process "$preflight" false
+    "${oci[@]}" exec --process "$dir/process.json" "$cid" || die 'crun direct-exec security preflight failed. No sudo permission granted.'
+    # Install sudo in the original filesystem if needed, using the existing
+    # restricted root exec. Never fall back to a privileged container.
+    root_exec /bin/sh -c '
+        set -eu
+        if command -v sudo >/dev/null && command -v visudo >/dev/null; then exit 0; fi
+        if command -v apt-get >/dev/null; then export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y --no-install-recommends sudo
+        elif command -v dnf >/dev/null; then dnf install -y sudo
+        elif command -v microdnf >/dev/null; then microdnf install -y sudo
+        elif command -v apk >/dev/null; then apk add --no-cache sudo
+        elif command -v pacman >/dev/null; then pacman -Syu --noconfirm --needed sudo
+        elif command -v zypper >/dev/null; then zypper --non-interactive install sudo
+        else echo "Install sudo via --root-run first." >&2; exit 1; fi
+        command -v sudo >/dev/null && command -v visudo >/dev/null
+    ' || die 'Cannot install sudo using the restricted root package session.'
+    root_exec /bin/sh -c '[ ! -e "$1" ] && [ ! -L "$1" ]' sh "$rule" || die 'A previous maintenance sudoers rule exists; review and remove it via --root-run before retrying.'
+    rule_pending=1
+    root_exec /bin/sh -c '
+        set -eu; umask 077
+        mkdir -p /etc/sudoers.d
+        set -C
+        printf "%s ALL=(ALL:ALL) NOPASSWD: ALL\n" "$1" > "$2"
+        chmod 0440 "$2"
+        visudo -c >/dev/null
+    ' sh "$login" "$rule" || die 'Cannot install temporary sudoers rule.'
+    # Both sudo and the shell remain bound by the existing seccomp/SELinux
+    # configuration and the original capability bounding set.
+    session_code="$preflight"'
+# Check the actual privileged process, not merely whether sudo returns UID 0.
+sudo -n /bin/sh -c '\''[ "$(id -u)" = 0 ] && awk " /^NoNewPrivs:/ {n=(\$2==0)} /^Seccomp:/ {s=(\$2==2)} /^CapBnd:/ {b=(\$2==\"00000000800000db\")} END {exit !(n&&s&&b)}" /proc/$$/status && { [ -z "$1" ] || [ "$(tr -d "\000" </proc/$$/attr/current)" = "$1" ]; }'\'' sh "$1" || { echo "sudo preflight failed." >&2; exit 1; }
+# crun relays bytes to the host terminal in raw mode. Enable newline
+# translation on the container PTY, not on the host or in the byte stream.
+# Do this after sudo preflight, just before the interactive shell starts.
+[ -t 0 ] && [ -t 1 ] && stty opost onlcr || { echo "Cannot configure maintenance terminal." >&2; exit 1; }
+printf "\nMaintenance: UID 1000, temporary sudo enabled in original container. Type exit when done.\n" >&2
+exec /bin/bash --noprofile --norc -i'
+    # Read the live size immediately before launch. crun's attached exec
+    # handles subsequent SIGWINCH events; no background resize process needed.
+    tty_size=$(stty size <&0) || die 'Cannot read host terminal size.'
+    read -r tty_rows tty_cols <<< "$tty_size"
+    [[ $tty_rows =~ ^[1-9][0-9]{0,4}$ && $tty_cols =~ ^[1-9][0-9]{0,4}$ ]] || die 'Invalid host terminal dimensions.'
+    (( tty_rows <= 65535 && tty_cols <= 65535 )) || die 'Host terminal dimensions out of range.'
+    make_process "$session_code" true
+    "${oci[@]}" exec --process "$dir/process.json" "$cid"
+)
+
+# SELinux CIL module for the podman_isolated domain. It builds on the udica
+# container templates (base_container, net_container) and adds only the access
+# needed to talk to Mutter through the dedicated socket label, plus /dev/kvm.
+# Uncertain types are wrapped in optional blocks: missing ones are skipped
+# instead of breaking the module. Local rules come from a validated file.
+selinux_local_rules() {
+    local cfg=${XDG_CONFIG_HOME:-$HOME/.config}
+    # Prefer the new location; keep using a legacy file if only that one exists.
+    if [[ ! -e $cfg/airtight-box/selinux-local.cil && -e $cfg/podman-isolated/selinux-local.cil ]]; then
+        printf '%s/podman-isolated/selinux-local.cil' "$cfg"
+    else
+        printf '%s/airtight-box/selinux-local.cil' "$cfg"
+    fi
+}
+selinux_policy() {
+    local mode=${2:-enforcing} file line trimmed re
+    (( $# <= 2 )) || die 'Usage: --selinux-policy [enforcing|permissive]'
+    case $mode in enforcing|permissive) ;; *) die 'Usage: --selinux-policy [enforcing|permissive]';; esac
+    file=$(selinux_local_rules)
+    re='^\(allow process [a-z0-9_.]+ \([a-z0-9_]+ \([a-z0-9_]+( [a-z0-9_]+)*\)\)\)$'
+    cat <<'CIL'
+; airtight-box SELinux module: domain podman_isolated.process for
+; --gui wayland and --kvm containers (the podman_isolated names are kept for
+; compatibility: install it as podman_isolated.cil to replace older versions). Install (udica package required):
+;   sudo semodule -i podman_isolated.cil /usr/share/udica/templates/base_container.cil /usr/share/udica/templates/net_container.cil
+(block podman_isolated
+    (blockinherit container)
+    (blockinherit net_container)
+    ; Label applied by airtight-box to the host Wayland socket file only.
+    (type wayland_socket)
+    (roletype object_r wayland_socket)
+    (typeattributeset file_type (wayland_socket))
+    (allow process wayland_socket (sock_file (getattr open read write append)))
+    ; Mutter runs as unconfined_t. A connect also needs write on the socket
+    ; file, so other file sockets of the session (D-Bus, systemd) stay closed.
+    (allow process unconfined_t (unix_stream_socket (connectto)))
+    (allow process unconfined_t (fd (use)))
+    (optional podman_isolated_wayland_tmpfs
+        (allow process user_tmpfs_t (file (getattr read map))))
+    (optional podman_isolated_socket_fs
+        (allow wayland_socket tmpfs_t (filesystem (associate))))
+    (optional podman_isolated_kvm
+        (allow process kvm_device_t (chr_file (getattr open read write ioctl map))))
+    (optional podman_isolated_nnp
+        (allow container_runtime_t process (process2 (nnp_transition nosuid_transition))))
+CIL
+    if [[ $mode == permissive ]]; then
+        printf '    ; Learning phase: log denials for this domain only, enforce elsewhere.\n    (typepermissive process)\n'
+    fi
+    if [[ -e $file || -L $file ]]; then
+        [[ -f $file && ! -L $file && -O $file ]] || die "Unsafe local rules file: $file"
+        printf '    ; Local rules: %s\n' "$file"
+        while IFS= read -r line || [[ -n $line ]]; do
+            trimmed=${line#"${line%%[![:space:]]*}"}; trimmed=${trimmed%"${trimmed##*[![:space:]]}"}
+            if [[ -z $trimmed ]]; then continue; fi
+            if [[ $trimmed == \;* ]]; then printf '    %s\n' "$trimmed"; continue; fi
+            [[ $trimmed =~ $re ]] || die "Unsupported line in $file (only '(allow process TYPE (CLASS (PERMS)))' and ';' comments): $line"
+            printf '    %s\n' "$trimmed"
+        done < "$file"
+    fi
+    printf ')\n'
+}
+# Convert AVC records (ausearch output on stdin) for this domain into CIL
+# allow rules. Pure text processing, no privileges. Rules on sensitive targets
+# are emitted commented out for explicit review.
+selinux_learn() {
+    (( $# == 1 )) || die 'Usage: sudo ausearch -m AVC -ts boot | airtight-box --selinux-learn'
+    [[ ! -t 0 ]] || die 'Pipe audit records: sudo ausearch -m AVC -ts boot | airtight-box --selinux-learn'
+    printf '; Generated by airtight-box --selinux-learn on %s. Review before installing.\n' "$(date -Iseconds)"
+    awk -v src="$selinux_type" '
+        function risky(t, c) {
+            if (t ~ /home|ssh|gpg|keyring|secret|shadow|passwd|sudo|security_t|auth|dbus|systemd|init_t|xserver|user_tmp_t|admin|cert|container_runtime|var_run_t|docker/) return 1
+            if (c ~ /^(capability|capability2|cap_userns|cap2_userns|security|system|bpf|perf_event)$/) return 1
+            if (c ~ /^process2?$/ && t != "process") return 1
+            return 0
+        }
+        /avc:[[:space:]]+denied/ {
+            perms = ""; s = ""; t = ""; c = ""
+            if (match($0, /\{[^}]*\}/)) perms = substr($0, RSTART + 1, RLENGTH - 2)
+            n = split($0, f, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) {
+                if (f[i] ~ /^scontext=/) s = substr(f[i], 10)
+                else if (f[i] ~ /^tcontext=/) t = substr(f[i], 10)
+                else if (f[i] ~ /^tclass=/) c = substr(f[i], 8)
+            }
+            split(s, sp, ":"); split(t, tp, ":")
+            if (sp[3] != src) next
+            tt = tp[3]
+            if (tt == src) tt = "process"
+            else if (index(tt, "podman_isolated.") == 1) tt = substr(tt, 17)
+            if (tt !~ /^[a-z0-9_.]+$/ || c !~ /^[a-z0-9_]+$/) next
+            k = tt " " c
+            np = split(perms, pa, /[[:space:]]+/)
+            for (j = 1; j <= np; j++) {
+                if (pa[j] !~ /^[a-z0-9_]+$/ || ((k, pa[j]) in have)) continue
+                have[k, pa[j]] = 1; list[k] = list[k] (list[k] == "" ? "" : " ") pa[j]
+            }
+        }
+        END {
+            for (k in list) {
+                split(k, kc, " ")
+                rule = "(allow process " kc[1] " (" kc[2] " (" list[k] ")))"
+                if (risky(kc[1], kc[2])) print "; REVIEW sensitive target, uncomment only if intended: " rule
+                else print rule
+            }
+        }' | sort
+}
+# Install the completion where bash-completion loads it on demand, by command name.
+install_completion() {
+    (( $# == 1 )) || die 'Usage: --install-completion'
+    local data=${XDG_DATA_HOME:-$HOME/.local/share} dir cmd target tmp
+    [[ $data == /* ]] || die 'Invalid XDG_DATA_HOME.'
+    dir="$data/bash-completion/completions"
+    mkdir -p -- "$dir" || die "Cannot create $dir"
+    [[ -d $dir && ! -L $dir && -O $dir ]] || die "Unsafe completion directory: $dir"
+    for cmd in airtight-box; do
+        target="$dir/$cmd"
+        [[ ! -L $target ]] || die "Refusing symlink: $target"
+        tmp=$(mktemp "$dir/.$cmd.XXXXXXXX") || die 'Cannot create temporary file.'
+        if ! completion_bash > "$tmp"; then rm -f -- "$tmp"; die 'Cannot write completion.'; fi
+        chmod 644 -- "$tmp" && mv -f -- "$tmp" "$target" || { rm -f -- "$tmp"; die "Cannot install $target"; }
+    done
+    printf 'Installed: %s/airtight-box\n' "$dir"
+    if [[ ! -r /usr/share/bash-completion/bash_completion ]]; then
+        warn 'bash-completion is not installed; add to ~/.bashrc instead: source <(airtight-box --completion bash)'
+    fi
+    printf 'Open a new terminal to use TAB completion. Re-run after updating this script.\n'
+}
+
+# Emit a Bash completion definition, rather than sourcing this executable
+# (which uses strict shell options and performs container management).
+completion_bash() {
+    cat <<'BASH_COMPLETION'
+# Bash completion for airtight-box. All Podman queries are read-only.
+_airtight_box_complete() {
+    local cur=${COMP_WORDS[COMP_CWORD]-} prev='' item start=$COMP_CWORD
+    local trim='' choices='' first=${COMP_WORDS[1]-}
+    local -a engine=(podman --remote=false --default-mounts-file=/dev/null)
+    local actions='--start --stop --restart --enter --root --root-run --sudo-session --gui-start --gui-stop --gui-status --gui-run --mount --browse --unmount --setup-shell --completion --install-completion --selinux-policy --selinux-learn --help -h'
+    local options='--gpu --gui --gui-size --gui-renderer --distro --version --image --home-mode --shell --packages --kvm --bootstrap --memory --cpus --pids --help'
+    local distros='fedora ubuntu debian archlinux arch alpine opensuse opensuse-tumbleweed almalinux rockylinux'
+    COMPREPLY=()
+
+    # Readline normally treats ':' as a word break; reconstruct an image
+    # reference, then return only the portion Readline will replace.
+    if [[ ${COMP_WORDBREAKS-} == *:* ]]; then
+        while (( start > 1 )); do
+            if [[ ${COMP_WORDS[start]} == : || ${COMP_WORDS[start-1]} == : ]]; then
+                start=$((start-1))
+                cur=${COMP_WORDS[start]}$cur
+            else
+                break
+            fi
+        done
+        if [[ $cur == *:* ]]; then trim=${cur%:*}:; fi
+    fi
+    if (( start > 0 )); then prev=${COMP_WORDS[start-1]}; fi
+
+    if (( start == 1 )); then
+        # First positional argument is a NEW container name, not an existing
+        # one. Existing names are offered after management actions only.
+        choices=$actions
+    else
+        case $first in
+            --start|--stop|--restart|--enter|--root|--root-run|--sudo-session|--gui-start|--gui-stop|--gui-status|--gui-run|--mount|--browse|--unmount|--setup-shell)
+                if (( start == 2 )); then
+                    # Include stopped containers, but not unrelated Distroboxes.
+                    # No fallback to remote engines or unfiltered container lists.
+                    while IFS= read -r item; do
+                        [[ $item =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ && $item == "$cur"* ]] || continue
+                        COMPREPLY+=("$item")
+                    done < <("${engine[@]}" ps -a --filter label=io.podman-isolated.home --format '{{.Names}}' 2>/dev/null)
+                fi
+                # The remaining words of --gui-run/--root-run belong to an
+                # arbitrary command INSIDE the container, not this script.
+                return 0;;
+            --completion)
+                if (( start == 2 )); then choices=bash; fi;;
+            --selinux-policy)
+                if (( start == 2 )); then choices='enforcing permissive'; fi;;
+            --help|-h|--install-completion|--selinux-learn) return 0;;
+            *)
+                case $prev in
+                    --gpu) choices='auto intel nvidia both none';;
+                    --gui) choices='none native waypipe wayland isolated headless';;
+                    --gui-renderer) choices='auto gl pixman';;
+                    --home-mode) choices='isolated shared';;
+                    --shell) choices='auto /bin/bash /bin/sh';;
+                    --bootstrap) choices='auto minimal dev';;
+                    --distro) choices=$distros;;
+                    --version) choices=latest;;
+                    --memory) choices='2g 4g 8g 16g 32g';;
+                    --cpus) choices='1 2 4 8 16';;
+                    --pids) choices='512 1024 2048 4096 8192';;
+                    --gui-size) choices='1024x768 1280x800 1920x1080 2560x1440';;
+                    --image)
+                        choices=$distros
+                        ;;
+                    *)
+                        # Offer only options that are not already on the line.
+                        for item in $options; do
+                            [[ " ${COMP_WORDS[*]:2:start-2} " == *" $item "* ]] || choices+=" $item"
+                        done
+                        if (( start == 2 )) && [[ $cur != -* ]]; then
+                            choices+=" $distros"
+                        fi;;
+                esac
+                # Suggest local OCI images, never query a registry on TAB.
+                if [[ $prev == --image || ( $start == 2 && $cur != -* ) ]]; then
+                    local -a images=()
+                    while IFS= read -r item; do
+                        [[ -n $item && $item != *'<none>'* && $item != *[[:space:]]* ]] || continue
+                        [[ $item != localhost/podman-isolated/prepared:* ]] || continue
+                        images+=("$item")
+                    done < <("${engine[@]}" images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null)
+                    for item in "${images[@]}"; do
+                        [[ $item == "$cur"* ]] && COMPREPLY+=("${item#"$trim"}")
+                    done
+                    # Common explicit tag, even if an image is not local yet.
+                    if [[ $cur == *:* && ${cur%:*} != *:* ]]; then
+                        item=${cur%:*}:latest
+                        [[ $item == "$cur"* ]] && COMPREPLY+=("${item#"$trim"}")
+                    fi
+                fi;;
+        esac
+    fi
+    local -a static_choices=()
+    read -r -a static_choices <<< "$choices"
+    for item in "${static_choices[@]}"; do
+        [[ $item == "$cur"* ]] && COMPREPLY+=("${item#"$trim"}")
+    done
+    # Deduplicate without interpreting any returned value as shell code.
+    local -a unique=()
+    local candidate seen duplicate
+    for candidate in "${COMPREPLY[@]}"; do
+        duplicate=false
+        for seen in "${unique[@]}"; do
+            if [[ $candidate == "$seen" ]]; then duplicate=true; break; fi
+        done
+        if ! $duplicate; then unique+=("$candidate"); fi
+    done
+    COMPREPLY=("${unique[@]}")
+    return 0
+}
+complete -F _airtight_box_complete airtight-box
+BASH_COMPLETION
+}
+
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
+case ${1:-} in
+    --completion)
+        [[ $# == 2 && $2 == bash ]] || die 'Usage: --completion bash'
+        completion_bash; exit 0;;
+    --install-completion) install_completion "$@"; exit $?;;
+    --selinux-policy) selinux_policy "$@"; exit $?;;
+    --selinux-learn) selinux_learn "$@"; exit $?;;
+    --gui-run) gui_run "$@"; exit $?;;
+    --sudo-session) sudo_session "$@"; exit $?;;
+    --root-run) root_run "$@"; exit $?;;
+    --start|--stop|--restart|--enter|--gui-start|--gui-stop|--gui-status|--root|--mount|--browse|--unmount|--setup-shell) manage "$@"; exit $?;;
+esac
+(( $# >= 1 )) || { usage >&2; exit 2; }
+name=$1; shift
+validate_name "$name"
+distro=''; version=''; image=''; positional=''
+if (( $# )) && [[ $1 != -* ]]; then positional=$1; shift; fi
+gpu=auto; memory=8g; cpus=4; pids=512; packages=false; kvm=false; gui=none; gui_size=1280x800; gui_renderer=auto; home_mode=isolated; shell_requested=auto; bootstrap=auto
+while (( $# )); do
+    case $1 in
+        --gpu|--memory|--cpus|--pids|--distro|--version|--image|--gui|--gui-size|--gui-renderer|--shell|--bootstrap)
+            (( $# >= 2 )) && [[ -n $2 && $2 != --* ]] || die "Missing value for $1"
+            case $1 in
+                --gpu) gpu=$2;; --memory) memory=$2;;
+                --cpus) cpus=$2;; --pids) pids=$2;;
+                --gui) gui=$2;; --gui-size) gui_size=$2;; --gui-renderer) gui_renderer=$2;;
+                --distro) [[ -z $distro ]] || die 'Duplicate --distro.'; distro=$2;;
+                --version) [[ -z $version ]] || die 'Duplicate --version.'; version=$2;;
+                --image) [[ -z $image ]] || die 'Duplicate --image.'; image=$2;;
+                --shell) shell_requested=$2;; --bootstrap) bootstrap=$2;;
+            esac
+            shift 2;;
+        --packages) packages=true; shift;;
+        --kvm) kvm=true; shift;;
+        --home-mode)
+            case ${2:-} in isolated|shared) home_mode=$2;; *) die "--home-mode requires isolated or shared.";; esac
+            shift 2;;
+        --help) usage; exit 0;;
+        *) die "Unknown option: $1";;
+    esac
+done
+# Resolve common distro aliases without relying on registries.conf short names.
+if [[ -n $positional ]]; then
+    [[ -z $distro && -z $image ]] || die 'Use either a positional image/distro or --distro/--image.'
+    case ${positional%%:*} in
+        fedora|ubuntu|debian|archlinux|arch|alpine|opensuse|opensuse-tumbleweed|almalinux|rockylinux)
+            distro=${positional%%:*}
+            if [[ $positional == *:* ]]; then
+                [[ -z $version ]] || die 'Specify the distro version only once.'
+                version=${positional#*:}
+                [[ -n $version ]] || die 'Empty distro version.'
+            fi;;
+        *) image=$positional;;
+    esac
+fi
+if [[ -n $image ]]; then
+    [[ -z $distro && -z $version ]] || die '--image cannot be combined with --distro or --version.'
+else
+    distro=${distro:-fedora}
+    version=${version:-latest}
+    [[ $version =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || die 'Invalid image tag.'
+    case $distro in
+        fedora|ubuntu|debian|alpine|almalinux) repo=docker.io/library/$distro;;
+        archlinux|arch) repo=docker.io/library/archlinux;;
+        opensuse) repo=registry.opensuse.org/opensuse/leap;;
+        opensuse-tumbleweed) repo=registry.opensuse.org/opensuse/tumbleweed;;
+        rockylinux) repo=docker.io/rockylinux/rockylinux;;
+        *) die "Unknown distro '$distro'; use --image for a custom image.";;
+    esac
+    image="$repo:$version"
+fi
+[[ -n $image && $image != -* && ! $image =~ [[:space:]] ]] || die 'Invalid image name.'
+case $gpu in auto|intel|nvidia|both|none) ;; *) die "Invalid GPU mode: $gpu";; esac
+case $bootstrap in auto) if $packages; then bootstrap=dev; else bootstrap=minimal; fi;; minimal|dev) ;; *) die "Invalid bootstrap mode: $bootstrap";; esac
+case $shell_requested in auto|/bin/bash|/bin/sh) ;; *) die "Invalid shell: $shell_requested (use auto, /bin/bash or /bin/sh).";; esac
+[[ $memory =~ ^[1-9][0-9]*[bBkKmMgG]?$ ]] || die 'Invalid memory limit.'
+[[ $cpus =~ ^[0-9]+([.][0-9]+)?$ && $cpus =~ [1-9] ]] || die 'Invalid CPU limit.'
+[[ $pids =~ ^[1-9][0-9]*$ ]] || die 'Invalid PID limit.'
+case $gui in none|native|waypipe|wayland|isolated|headless) ;; *) die "Invalid GUI mode: $gui";; esac
+case $gui_renderer in auto|gl|pixman) ;; *) die 'Invalid Weston renderer.';; esac
+[[ $gui_size =~ ^[1-9][0-9]{0,3}x[1-9][0-9]{0,3}$ ]] || die 'Invalid GUI size; use WIDTHxHEIGHT.'
+local_engine
+command -v pasta >/dev/null || die 'pasta is missing. Install the Fedora passt package.'
+if [[ $gui == waypipe ]]; then
+    command -v waypipe >/dev/null || warn 'waypipe is not installed on the host; install it before using --gui-run.'
+    command -v python3 >/dev/null || warn 'python3 is not installed on the host; it is required by --gui-run.'
+fi
+# Wayland mode and KVM use the dedicated SELinux domain; fail before any change
+# if SELinux is enabled and the policy is not installed.
+use_custom_domain=false
+if [[ $gui == wayland ]] || $kvm; then
+    if selinux_enabled; then
+        if ! selinux_policy_installed; then selinux_policy_hint; die "The $selinux_type SELinux domain is not installed."; fi
+        use_custom_domain=true
+    fi
+fi
+if [[ $gui == wayland ]]; then
+    parent_socket
+    wayland_source=$parent_wayland
+fi
+if $kvm; then
+    [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || die '/dev/kvm is unavailable (enable virtualization in firmware and load the kvm module).'
+fi
+# Fail closed on older Pasta releases without the host mapping controls.
+pasta_help=$(pasta --help 2>&1 || true)
+[[ $pasta_help == *--map-guest-addr* && $pasta_help == *--no-map-gw* ]] || die 'Pasta lacks required host mapping controls; update passt.'
+[[ $("${pod[@]}" info --format '{{.Host.CgroupsVersion}}') == v2 ]] || die 'cgroups v2 is required.'
+# The explicit global --default-mounts-file=/dev/null overrides mounts.conf.
+# Keep it on every Podman invocation, including start/restart. The rootless
+# info check above fails before creation if the installed Podman lacks it.
+if "${pod[@]}" container exists "$name"; then
+    die "Container '$name' already exists; it has not been modified."
+else
+    rc=$?; [[ $rc == 1 ]] || die "Cannot check container existence (status $rc)."
+fi
+
+# Reuse the dedicated directory, but never follow a symlink at its root.
+# Reject symlinks to prevent accidental exposure of unrelated host directories.
+[[ -n ${HOME:-} && $HOME == /* && -d $HOME ]] || die 'Invalid HOME.'
+host_home=$(realpath -e -- "$HOME")
+base="$host_home/podman-home"
+[[ ! -L $base ]] || die "Refusing symlink: $base"
+if [[ ! -e $base ]]; then
+    mkdir -m 700 -- "$base" || die "Cannot create $base"
+fi
+[[ -d $base && ! -L $base && -O $base ]] || die "Home base must be a real directory owned by you: $base"
+# Reject a writable-by-others parent directory.
+base_mode=$(stat -c '%a' -- "$base")
+(( (8#$base_mode & 0022) == 0 )) || die "Home base must not be group/world writable: $base"
+home_dir="$base/$name"
+[[ $home_dir != *:* && $home_dir != *$'\n'* ]] || die 'Unsupported character in bind-mount path.'
+[[ ! -L $home_dir ]] || die "Refusing symlink: $home_dir"
+if [[ -e $home_dir ]]; then
+    [[ -d $home_dir ]] || die "Existing home is not a directory: $home_dir"
+    if [[ $home_mode == shared ]]; then
+        [[ -O $home_dir && -r $home_dir && -w $home_dir && -x $home_dir ]] || die 'Existing shared home is not owned/accessed by your host user; migrate ownership explicitly before reusing it.'
+    fi
+    warn "Reusing existing home without deleting its contents: $home_dir"
+    if [[ $home_mode == isolated ]]; then warn 'Podman :U will recursively remap ownership and :Z will relabel existing files. Back up important data first.'; fi
+fi
+warn_native_mounts
+# Label the host socket only after all checks that do not change anything.
+if [[ $gui == wayland ]]; then
+    wayland_prepare "$wayland_source" "$home_mode" || die 'Cannot prepare the host Wayland socket.'
+fi
+
+# Intel: expose render nodes only, not DRM display/control nodes.
+intel_devices=()
+shopt -s nullglob
+for sys in /sys/class/drm/renderD*; do
+    [[ -r $sys/device/vendor ]] || continue
+    [[ $(<"$sys/device/vendor") == 0x8086 ]] || continue
+    dev=/dev/dri/${sys##*/}
+    [[ -c $dev ]] || continue
+    intel_devices+=("--device=$dev:$dev:rw")
+done
+
+# NVIDIA: use CDI for driver libraries, hooks and devices, not manual mounts.
+nvidia_available=false
+if command -v nvidia-ctk >/dev/null; then
+    if cdi=$(nvidia-ctk cdi list 2>/dev/null); then
+        if grep -Eq '(^|[[:space:]])nvidia\.com/gpu=all([[:space:]]|$)' <<<"$cdi"; then
+            nvidia_available=true
+        fi
+    fi
+fi
+
+devices=()
+case $gpu in
+    intel|both)
+        (( ${#intel_devices[@]} > 0 )) || die 'No Intel DRM render node found.'
+        devices+=("${intel_devices[@]}");;
+    auto) devices+=("${intel_devices[@]}");;
+esac
+case $gpu in
+    nvidia|both)
+        $nvidia_available || die 'NVIDIA CDI unavailable; check nvidia-ctk cdi list.'
+        devices+=(--device=nvidia.com/gpu=all);;
+    auto)
+        if $nvidia_available; then
+            devices+=(--device=nvidia.com/gpu=all)
+        elif [[ -e /dev/nvidiactl ]]; then
+            warn 'NVIDIA detected but CDI is unavailable; using Intel if present.'
+        fi;;
+esac
+if [[ $gpu != auto && $gpu != none ]] && (( ${#devices[@]} == 0 )); then die 'No requested GPU available.'; fi
+
+# Keep supplementary groups for render/video device permissions (crun only).
+command -v crun >/dev/null || die 'crun is required for keep-groups.'
+# Warn specifically about the device classes actually requested; never alter host policy.
+if command -v getenforce >/dev/null && [[ $(getenforce) == Enforcing ]] && command -v getsebool >/dev/null; then
+    generic=$(getsebool container_use_devices 2>/dev/null || true)
+    if [[ $generic != *'--> on' ]]; then
+        for device in "${devices[@]}"; do
+            case $device in
+                *nvidia.com/gpu=*)
+                    if [[ $(getsebool container_use_xserver_devices 2>/dev/null || true) != *'--> on' ]]; then
+                        warn 'NVIDIA SELinux access may require: sudo setsebool -P container_use_xserver_devices on (global policy).'
+                    fi;;
+                *renderD*)
+                    if [[ $(getsebool container_use_dri_devices 2>/dev/null || true) != *'--> on' ]]; then
+                        warn 'Intel SELinux access may require: sudo setsebool -P container_use_dri_devices on (global policy).'
+                    fi;;
+            esac
+        done
+    else
+        warn 'container_use_devices is on; consider narrower graphics-specific SELinux booleans.'
+    fi
+fi
+
+# A normal development account; isolated is the default namespace policy.
+# Explicit size leaves enough IDs for system accounts (including nobody).
+inner_user=$(id -un)
+[[ $inner_user =~ ^[a-z_][a-z0-9_-]*$ && $inner_user != root ]] || die 'Unsupported host login name.'
+inner_home="/home/$name"
+inner_uid=1000; inner_gid=1000
+case $home_mode in
+    isolated)
+        userns=auto:size=65536
+        mount_opts=rw,Z,U,nodev,nosuid;;
+    shared)
+        # Map the invoking user's UID/GID to the development account, but
+        # limit the namespace so auto containers can still allocate IDs.
+        # No :U: preserve native ownership of the fresh host directory.
+        userns=keep-id:uid=1000,gid=1000,size=65536
+        mount_opts=rw,Z,nodev,nosuid
+        warn 'Shared home: development UID/GID are mapped to your host identity.';;
+esac
+# Prepare account and tools before any persistent home is mounted. A disposable
+# root container has no GPU, host session sockets or bind mounts. Its image is
+# committed locally; the final development container is created with the
+# original restrictive capability policy and no-new-privileges.
+original_image=$image
+prepare_image "$original_image" "$inner_user" "$inner_home" "$shell_requested" "$bootstrap" "$gui"
+image=$prepared_image
+inner_shell=$prepared_shell
+if [[ $shell_requested == auto && $inner_shell == /bin/sh ]]; then warn 'Bash not installed in the prepared image; using /bin/sh.'; fi
+if [[ $inner_shell == /bin/bash ]]; then default_prompt='📦 [\u@\h \W]\$ '; else default_prompt='📦 $ '; fi
+args=(
+    --name "$name" --hostname "$name"
+    --runtime=crun
+    --userns="$userns" --user="$inner_uid:$inner_gid"
+    --passwd=false
+    --pid=private --ipc=private --uts=private --cgroupns=private
+    # Disable the gateway and guest address mappings, and automatic TCP/UDP forwarding.
+    --network=pasta:--no-map-gw,--map-guest-addr,none,-t,none,-u,none,-T,none,-U,none
+    --no-hosts --http-proxy=false --env-host=false
+    --security-opt=no-new-privileges --init
+    --group-add=keep-groups
+    --image-volume=ignore --no-healthcheck
+    --memory="$memory" --cpus="$cpus" --pids-limit="$pids"
+    --env="HOME=$inner_home" --env="USER=$inner_user" --env="LOGNAME=$inner_user" --workdir="$inner_home"
+    --env="SHELL=$inner_shell" --env=LANG=C.UTF-8 --env=PODMAN_ISOLATED_CONTAINER=1 --env="PS1=$default_prompt"
+    --label="$label_prefix.shell=$inner_shell"
+    --volume="$home_dir:$inner_home:$mount_opts"
+    --label="$label_prefix.home=$inner_home"
+    --label="$label_prefix.home-mode=$home_mode"
+    --label="$label_prefix.home-source=$home_dir"
+    --label="$label_prefix.user=$inner_uid:$inner_gid"
+    --label="$label_prefix.login=$inner_user"
+    --entrypoint=/bin/sh
+    --label="$label_prefix.gui=$gui"
+    --label="$label_prefix.layout=on-demand-v2"
+    --label="$label_prefix.bootstrap=$bootstrap"
+    --label="$label_prefix.gui-size=$gui_size"
+    --label="$label_prefix.gui-renderer=$gui_renderer"
+)
+# Podman explicitly grants --cap-add to non-root processes (including ambient
+# capabilities). Set the default bounding set instead; ordinary non-root
+# processes receive no effective/permitted/inheritable/ambient capabilities.
+# The private override is used only at create time, never installed globally.
+if ! $packages; then
+    args+=(--cap-drop=ALL)
+fi
+args+=(--label="$label_prefix.packages=$packages")
+
+# No GUI server/socket is required for container start. Only Weston modes
+# mount the dedicated persistent directory. Native mode receives an FD per app.
+args+=(--unsetenv=DISPLAY --unsetenv=WAYLAND_SOCKET
+       --unsetenv=DBUS_SESSION_BUS_ADDRESS --unsetenv=SSH_AUTH_SOCK)
+if [[ $gui == none ]]; then args+=(--unsetenv=XDG_RUNTIME_DIR); fi
+# Waypipe sets WAYLAND_DISPLAY/WAYLAND_SOCKET for each forwarded application.
+if [[ $gui == none || $gui == native || $gui == waypipe ]]; then args+=(--unsetenv=WAYLAND_DISPLAY); fi
+if [[ $gui != none ]]; then
+    args+=(--tmpfs=/run/podman-runtime:rw,nodev,nosuid,noexec,mode=1777
+           --env=XDG_RUNTIME_DIR=/run/podman-runtime/user
+           --env=GDK_BACKEND=wayland --env=QT_QPA_PLATFORM=wayland)
+fi
+if [[ $gui == wayland ]]; then
+    # Only the socket file: never the runtime directory and its other sockets.
+    args+=(--label="$label_prefix.gui-wayland-source=$wayland_source"
+           --volume="$wayland_source:$wayland_container_path:rw,nodev,nosuid,noexec"
+           --env="WAYLAND_DISPLAY=$wayland_container_path")
+fi
+if $use_custom_domain; then
+    args+=(--security-opt="label=type:$selinux_type" --label="$label_prefix.selinux-type=$selinux_type")
+fi
+args+=(--label="$label_prefix.kvm=$kvm")
+if $kvm; then args+=(--device=/dev/kvm:/dev/kvm:rw); fi
+if [[ $gui == isolated || $gui == headless ]]; then
+    prepare_gui_dir
+    gui_source=$gui_dir
+    [[ $gui_source != *:* && $gui_source != *$'\n'* ]] || die 'Unsupported character in GUI directory path.'
+    if systemctl --user is-active --quiet "$gui_unit"; then die 'Old Weston service is running; stop it before recreating the container.'; fi
+    args+=(--label="$label_prefix.gui-source=$gui_source"
+           --volume="$gui_source:/run/podman-gui:ro,Z,nodev,nosuid,noexec"
+           --env=WAYLAND_DISPLAY=/run/podman-gui/display)
+fi
+cap_config=
+cleanup_on_exit() {
+    if [[ -n $cap_config ]]; then rm -f -- "$cap_config"; fi
+}
+trap cleanup_on_exit EXIT
+if [[ ! -e $home_dir && ! -L $home_dir ]]; then
+    mkdir -m 700 -- "$home_dir" || die "Cannot create home: $home_dir"
+fi
+[[ -d $home_dir && ! -L $home_dir ]] || die 'Unsafe home directory.'
+if [[ $home_mode == shared ]]; then
+    [[ -O $home_dir ]] || die 'Shared home must belong to the host user.'
+    chgrp "$(id -g)" -- "$home_dir" || die 'Cannot set shared home primary group.'
+    chmod 0700 -- "$home_dir" || die 'Cannot set shared home permissions.'
+fi
+printf 'Home directory: %s -> %s (%s)\n' "$home_dir" "$inner_home" "$home_mode"
+printf 'Creating %s with image %s\n' "$name" "$image"
+printf 'GPU: %s\n' "${devices[*]}"
+# Create separately so an unsuccessful start can be investigated or removed.
+create_cmd=("${pod[@]}")
+if $packages; then
+    cap_config=$(mktemp "${TMPDIR:-/tmp}/podman-isolated-capabilities.XXXXXXXX")
+    cat > "$cap_config" <<'CAPCONF'
+[containers]
+default_capabilities = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID", "SETFCAP", {append=false}]
+CAPCONF
+    create_cmd=(env "CONTAINERS_CONF_OVERRIDE=$cap_config" "${pod[@]}")
+fi
+if ! "${create_cmd[@]}" create "${args[@]}" "${devices[@]}" "$image" -c 'umask 077; if [ -n "${XDG_RUNTIME_DIR:-}" ]; then if [ ! -d "$XDG_RUNTIME_DIR" ]; then mkdir -m 700 "$XDG_RUNTIME_DIR" || exit 1; fi; [ -O "$XDG_RUNTIME_DIR" ] && [ ! -L "$XDG_RUNTIME_DIR" ] && [ "$(stat -c %a "$XDG_RUNTIME_DIR")" = 700 ] || exit 1; fi; exec sleep infinity' >/dev/null; then
+    die "Container creation failed. Home directory '$home_dir' was retained; inspect it before removing it."
+fi
+if [[ -n $cap_config ]]; then rm -f -- "$cap_config"; cap_config=; fi
+if ! "${pod[@]}" start "$name" >/dev/null; then
+    die "Container was created but failed to start. Inspect it with: podman inspect $name"
+fi
+[[ $("${pod[@]}" inspect --format '{{.State.Running}}' "$name") == true ]] || die "Container exited. Check: podman logs $name"
+# Validate actual identity and account fields, not arbitrary GECOS text.
+# Check a fresh development exec, via /proc.
+if $packages; then expected_caps=800000db; else expected_caps=0; fi
+if ! "${pod[@]}" exec -i --user "$inner_uid:$inner_gid" "$name" /bin/sh -s -- "$inner_user" "$inner_home" "$expected_caps" "$inner_shell" <<'VALIDATE'
+expected_user=$1; expected_home=$2; expected_caps=$3; expected_shell=$4
+fail=0
+check() { if ! "$@"; then printf 'Validation failed: %s\n' "$*" >&2; fail=1; fi; }
+check test "$(id -u)" = 1000
+check test "$(id -g)" = 1000
+check test "$HOME" = "$expected_home"
+check test "$SHELL" = "$expected_shell"
+check test -x "$SHELL"
+check test -d "$HOME"
+check test -w "$HOME"
+check test -x "$HOME"
+check awk -F: -v u="$expected_user" -v h="$expected_home" -v s="$expected_shell" '$1==u && $3==1000 && $4==1000 && $6==h && $7==s { found=1 } END { exit !found }' /etc/passwd
+if ! awk -v expected="$expected_caps" '/^Cap(Inh|Prm|Eff|Amb):/ { n++; if ($2 !~ /^0+$/) bad=1 } /^CapBnd:/ { v=$2; sub(/^0+/, "", v); if (v=="") v="0"; bnd=(v==expected) } /^NoNewPrivs:/ { nn=($2==1) } /^Seccomp:/ { sc=($2==2) } END { exit !(n==4 && !bad && bnd && nn && sc) }' /proc/$$/status; then
+    printf 'Development process security validation failed:\n' >&2
+    grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs|Seccomp):' /proc/$$/status >&2
+    fail=1
+fi
+if [ "$fail" -ne 0 ]; then
+    id >&2; ls -ld "$HOME" >&2
+    awk -F: '$3==1000 { print }' /etc/passwd >&2
+fi
+exit "$fail"
+VALIDATE
+then
+    "${pod[@]}" stop "$name" >/dev/null || true
+    die 'Development validation failed (see specific checks above). Container and home retained.'
+fi
+# Check that the root session has exactly the intended effective capabilities,
+# and nothing else in the bounding set. Linux capability mask: 0x800000db.
+if ! "${pod[@]}" exec --user 0:0 --workdir / "$name" /bin/sh -c '
+    awk -v expected="$1" '\''/^Cap(Eff|Bnd):/ { n++; v=$2; sub(/^0+/, "", v); if (v=="") v="0"; if (v!=expected) bad=1 } END { exit !(n==2 && !bad) }'\'' /proc/$$/status || { grep -E "^Cap(Eff|Bnd):" /proc/$$/status >&2; exit 1; }
+' sh "$expected_caps"; then
+    "${pod[@]}" stop "$name" >/dev/null || true
+    die 'Administrative capability validation failed. Container and home retained.'
+fi
+if [[ $gui == waypipe ]]; then
+    if ! "${pod[@]}" exec "$name" /bin/sh -c 'command -v waypipe >/dev/null && command -v socat >/dev/null'; then
+        "${pod[@]}" stop "$name" >/dev/null || true
+        die 'waypipe or socat is missing in the container. Container and home retained.'
+    fi
+fi
+if [[ $gui == wayland ]]; then
+    if ! "${pod[@]}" exec "$name" /bin/sh -c 'test -S "$WAYLAND_DISPLAY" && test -w "$WAYLAND_DISPLAY"'; then
+        warn 'The Wayland socket is not writable in the container; check UID mapping and permissions.'
+    elif "${pod[@]}" exec "$name" /bin/sh -c 'command -v wayland-info >/dev/null'; then
+        "${pod[@]}" exec "$name" wayland-info >/dev/null 2>&1 || warn 'Wayland connection failed: check AVC denials (learning phase: --selinux-policy permissive).'
+    else
+        warn 'Install wayland-utils in the container to verify the Wayland connection (wayland-info).'
+    fi
+fi
+if $kvm; then
+    "${pod[@]}" exec "$name" /bin/sh -c 'test -r /dev/kvm && test -w /dev/kvm' || warn '/dev/kvm is not accessible in the container; check permissions and AVC denials.'
+fi
+# Verify actual host ownership and access in shared mode, not merely the flag.
+if [[ $home_mode == shared ]]; then
+    if [[ ! -O $home_dir || $(stat -c '%g' -- "$home_dir") != "$(id -g)" || ! -w $home_dir || ! -x $home_dir ]]; then
+        "${pod[@]}" stop "$name" >/dev/null || true
+        die 'Shared home ownership/access validation failed. Container and home retained.'
+    fi
+fi
+# Do not make a decorative prompt a reason to stop an otherwise valid sandbox.
+if ! setup_shell_prompt; then
+    warn "Container created; prompt setup incomplete. Retry: $0 --setup-shell $name"
+fi
+trap - EXIT
+printf 'Ready. Open a shell: %q --enter %q\n' "$0" "$name"
+printf 'Stop: %q --stop %q | Restart: %q --restart %q\n' "$0" "$name" "$0" "$name"
+if [[ $gui == wayland ]]; then printf 'GUI: wayland (host socket mounted)\n'; else printf 'GUI: %s (initially off)\n' "$gui"; fi
+case $gui in
+    isolated|headless) printf 'Enable GUI: %q --gui-start %q\n' "$0" "$name";;
+    native) printf 'Launch a Wayland app: %q --gui-run %q COMMAND [ARG...]\n' "$0" "$name";;
+    waypipe) printf 'Launch a Wayland app via waypipe: %q --gui-run %q COMMAND [ARG...]\n' "$0" "$name";;
+    wayland) printf 'Wayland: start GUI apps from any shell in the container. After logout/login: %q --restart %q\n' "$0" "$name";;
+esac
+if $use_custom_domain; then printf 'SELinux domain: %s\n' "$selinux_type"; fi
+if $kvm; then printf 'KVM: /dev/kvm available\n'; fi
+printf 'Native lifecycle: podman start %s | podman stop %s (review mounts.conf warning)\n' "$name" "$name"
+printf 'Home data survives container removal: %s\n' "$home_dir"
+if [[ $home_mode == shared ]]; then
+    printf 'Direct host access (no SSHFS): %s\n' "$home_dir"
+else
+    printf 'Mount home from the host: %q --mount %q\n' "$0" "$name"
+fi
+printf 'Open home in Nautilus: %q --browse %q\n' "$0" "$name"
