@@ -45,7 +45,8 @@ or add to ~/.bashrc: source <(airtight-box --completion bash)
 Default image: docker.io/library/fedora:latest
 Home: /home/NAME, bind-mounted from ~/airtight-home/NAME (mode 0700).
 A home left in the old ~/podman-home/NAME is moved there on creation.
-Development user: hal9000, internal UID/GID 1000.
+Development user: named after the box (NAME, like its home), UID/GID 1000.
+NAME must then be a valid user name: lowercase letters, digits, - and _.
 Bash is the default interactive shell; bootstrap selects sh if Bash
 is absent. A new home gets the distribution's startup files (/etc/skel), then
 guarded blocks are appended: history, ~/.bashrc.d, alias j=just with
@@ -1015,8 +1016,8 @@ esac
 count_uid=$(awk -F: '$3==1000 {n++} END {print n+0}' /etc/passwd)
 count_gid=$(awk -F: '$3==1000 {n++} END {print n+0}' /etc/group)
 [ "$count_uid" -le 1 ] && [ "$count_gid" -le 1 ] || fail 'Duplicate UID/GID 1000 in image.'
-awk -F: -v u="$u" '$1==u && $3!=1000 {bad=1} END {exit bad}' /etc/passwd || fail "Account $u has a different UID."
-awk -F: -v u="$u" '$1==u && $3!=1000 {bad=1} END {exit bad}' /etc/group || fail "Group $u has a different GID."
+awk -F: -v u="$u" '$1==u && $3!=1000 {bad=1} END {exit bad}' /etc/passwd || fail "The image already has an account named $u (not UID 1000): the user is named after the box, choose another box name."
+awk -F: -v u="$u" '$1==u && $3!=1000 {bad=1} END {exit bad}' /etc/group || fail "The image already has a group named $u (not GID 1000): the user is named after the box, choose another box name."
 old=$(awk -F: '$3==1000 {print $1}' /etc/passwd)
 grp=$(awk -F: '$3==1000 {print $1}' /etc/group)
 if [ -z "$grp" ]; then
@@ -1644,6 +1645,9 @@ if "${pod[@]}" container exists "$name"; then
 else
     rc=$?; [[ $rc == 1 ]] || die "Cannot check container existence (status $rc)."
 fi
+# The development user is named after the box, like its home (/home/NAME).
+[[ $name =~ ^[a-z_][a-z0-9_-]*$ && ${#name} -le 32 && $name != root ]] \
+    || die "The box name is also the development user's name: use lowercase letters, digits, '-' and '_', starting with a letter or '_', at most 32 characters (not 'root')."
 
 # Reuse the dedicated directory, but never follow a symlink at its root.
 # Reject symlinks to prevent accidental exposure of unrelated host directories.
@@ -1749,8 +1753,8 @@ fi
 
 # A normal development account; isolated is the default namespace policy.
 # Explicit size leaves enough IDs for system accounts (including nobody).
-# The same account name in every box, whoever runs the script.
-inner_user=hal9000
+# Named after the box, like its home, as on any Linux system (checked above).
+inner_user=$name
 inner_home="/home/$name"
 inner_uid=1000; inner_gid=1000
 case $home_mode in

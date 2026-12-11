@@ -85,10 +85,15 @@ airtight-box --start myproject
 
 Creating a box runs a short bootstrap in a disposable container (account
 setup, `/etc/hosts`, basic tools with `--packages`), then creates the real
-box. The development user is always **`hal9000`** (UID/GID 1000), whoever runs
-the script: if the image already has a user with UID 1000 (`dev` in the
+box. The development user is **named after the box**, like its home
+(`myproject`, `/home/myproject`), with UID/GID 1000. The box name must
+therefore also be a valid user name: lowercase letters, digits, `-` and `_`,
+starting with a letter or `_`, at most 32 characters. If the image already has
+a user with UID 1000 (`dev` in the
 [common-container](https://github.com/paolo-santucci/common-container) images,
-`ubuntu` in the official Ubuntu images), that account is renamed.
+`ubuntu` in the official Ubuntu images), that account is renamed; a name the
+image already uses for another account or group (`daemon`, `users`, ...) is
+refused.
 
 The box's `/etc/hosts` is written by the bootstrap: `localhost`, and the box's
 name on `127.0.1.1`, so tools that look up the hostname (`sudo`, Java, Gradle,
@@ -274,7 +279,7 @@ airtight-box --setup-shell NAME
 It also puts the distribution's defaults back in a `.bashrc` that older
 versions created with only their own blocks, and replaces the old 📦 prompt
 with 🔒. The development user name and `/etc/hosts` are fixed at creation:
-recreate the box to get `hal9000` and the new hosts file.
+recreate the box to get the user named after it and the new hosts file.
 
 ## Troubleshooting
 
@@ -286,6 +291,8 @@ recreate the box to get `hal9000` and the new hosts file.
 | A GUI app fails with SELinux denials | Learning phase, then `--selinux-learn` |
 | The emulator or Gradle dies after a few minutes | Memory or pids limit: recreate with `--pids 4096 --memory 16g`, check `journalctl -k \| grep -i oom` |
 | `unable to resolve host NAME`, Java `UnknownHostException` | A box created by an older version: `/etc/hosts` lacks the hostname. Recreate the box |
+| `The box name is also the development user's name` | Use a lowercase name (letters, digits, `-`, `_`), as for any Linux user |
+| `The image already has an account named NAME` | The box would reuse a system account's name (`daemon`, `users`, ...): choose another box name |
 
 ## Compatibility
 
@@ -294,7 +301,8 @@ name keep working: container labels (`io.podman-isolated.*`), SELinux names
 (`podman_isolated.*`), `~/.podman-isolated-gui` and the Wayland shell marker
 did not change. Boxes created before homes moved to `~/airtight-home` keep
 their `~/podman-home/NAME` home and their user name; new boxes use
-`~/airtight-home`, `~/airtight-mounts` (SSHFS) and `hal9000`. Two things you
+`~/airtight-home`, `~/airtight-mounts` (SSHFS) and a user named after the
+box. Two things you
 may want to do after switching:
 
 - Run `airtight-box --install-completion`. Completion files installed by the
