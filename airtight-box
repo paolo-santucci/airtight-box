@@ -6,7 +6,7 @@
 # Persistent rootless Podman sandbox for Linux (Fedora / Podman 5-6 / cgroups v2).
 # Dedicated home; optional Wayland socket; no host D-Bus or X11 mounts.
 # Optional SELinux domain podman_isolated.process for --gui wayland and --kvm.
-# Each container has a dedicated, reusable home under ~/podman-home/NAME.
+# Each container has a dedicated, reusable home under ~/airtight-home/NAME.
 set -Eeuo pipefail
 
 usage() {
@@ -24,7 +24,7 @@ Usage: airtight-box NAME [DISTRO[:TAG] | IMAGE] [options]
        airtight-box --selinux-policy [enforcing|permissive]  Emit the SELinux CIL module
        airtight-box --selinux-learn         Turn AVC records on stdin into CIL rules
   --gui none|native|waypipe|wayland|isolated|headless  Default: none
-  --kvm                         Pass /dev/kvm (Android emulator, nested VMs)
+  --kvm                         Pass /dev/kvm (headless emulator tests, VMs)
   --gui-size WIDTHxHEIGHT        Weston output size (default: 1280x800)
   --gui-renderer auto|gl|pixman  Weston compositor renderer (default: auto)
   --distro NAME                 fedora, ubuntu, debian, archlinux, alpine,
@@ -43,12 +43,15 @@ Usage: airtight-box NAME [DISTRO[:TAG] | IMAGE] [options]
 Bash completion: airtight-box --install-completion (re-run after updates),
 or add to ~/.bashrc: source <(airtight-box --completion bash)
 Default image: docker.io/library/fedora:latest
-Home: /home/NAME, bind-mounted from ~/podman-home/NAME (mode 0700).
-Development user: host login name, internal UID/GID 1000.
+Home: /home/NAME, bind-mounted from ~/airtight-home/NAME (mode 0700).
+A home left in the old ~/podman-home/NAME is moved there on creation.
+Development user: hal9000, internal UID/GID 1000.
 Bash is the default interactive shell; bootstrap selects sh if Bash
-is absent. Bash prompt includes 📦; existing startup files are preserved, with
-an idempotent guarded prompt block appended. --setup-shell updates prompts in
-existing containers but does not change their immutable creation settings.
+is absent. A new home gets the distribution's startup files (/etc/skel), then
+guarded blocks are appended: history, ~/.bashrc.d, alias j=just with
+completion, and a 🔒 prompt (distrobox uses 📦). Existing files are preserved.
+--setup-shell adds missing blocks to existing containers but does not change
+their immutable creation settings.
 Isolated: subordinate UID/GID; shared: mapped to the invoking host user.
 --root is an explicit host-initiated administrative shell; use --packages
 when creating a development container if package management is needed.
@@ -71,8 +74,8 @@ The development user must have no effective, permitted, inheritable or ambient
 capabilities; --packages sets a limited bounding set for administrative exec.
 SSHFS: install fuse-sshfs on Fedora host and an OpenSSH sftp-server in the
 container (Fedora: openssh-server). No SSH daemon or network port needed.
-Isolated: SSHFS mounts are opt-in under ~/podman-mounts/NAME.
-Shared: direct access under ~/podman-home/NAME, even when stopped; no SSHFS.
+Isolated: SSHFS mounts are opt-in under ~/airtight-mounts/NAME.
+Shared: direct access under ~/airtight-home/NAME, even when stopped; no SSHFS.
 --mount/--browse use the direct home in shared mode; --unmount is a no-op.
 Existing legacy containers retain their original mapping and home.
 Existing home directories are reused; never deleted. In isolated mode :U
@@ -107,6 +110,11 @@ start only inside the desktop session; after logout/login use --restart.
 Never mounted: host D-Bus (can start host processes via systemd), X11, Podman,
 ssh-agent/gpg-agent sockets, or the whole runtime directory.
 KVM: --kvm passes /dev/kvm and also runs the container as podman_isolated.process.
+Use it for what needs hardware virtualization inside the box: a headless
+Android emulator for instrumented tests, QEMU. A GUI emulator runs better in
+the android-dev-support distrobox (github.com/paolo-santucci/common-container).
+/etc/hosts: written by bootstrap (localhost, NAME on 127.0.1.1); Podman's own
+file is disabled, so no host.containers.internal entry points at the host.
 SELinux setup (once; requires the udica package for its container templates):
   airtight-box --selinux-policy permissive > podman_isolated.cil
   sudo semodule -i podman_isolated.cil /usr/share/udica/templates/base_container.cil \
@@ -546,14 +554,17 @@ warn_native_mounts() {
 mount_paths() {
     local host_home
     host_home=$(realpath -e -- "$HOME")
-    mount_base="$host_home/podman-mounts"
+    mount_base="$host_home/airtight-mounts"
     mount_dir="$mount_base/$name"
+    legacy_mount_dir="$host_home/podman-mounts/$name"
 }
 mount_type() { findmnt -rn --nocanonicalize -M "$mount_dir" -o FSTYPE 2>/dev/null || true; }
 unmount_home() {
     mount_paths
     local type
     type=$(mount_type)
+    # Mounts made by versions that used ~/podman-mounts.
+    if [[ -z $type ]]; then mount_dir=$legacy_mount_dir; type=$(mount_type); fi
     [[ -n $type ]] || return 0
     [[ $type == fuse.sshfs ]] || die "Refusing to unmount a non-SSHFS filesystem: $mount_dir"
     [[ $(findmnt -rn --nocanonicalize -M "$mount_dir" -o SOURCE) == "podman-isolated:$(get_label home)" ]] || die "Unexpected SSHFS source at $mount_dir"
@@ -564,9 +575,13 @@ unmount_home() {
 shared_home_path() {
     local host_home base source
     host_home=$(realpath -e -- "$HOME")
-    base="$host_home/podman-home"
-    mount_dir="$base/$name"
     source=$(get_label home-source)
+    # Containers created before the rename keep their ~/podman-home path.
+    case $source in
+        "$host_home/podman-home/$name") base="$host_home/podman-home";;
+        *) base="$host_home/airtight-home";;
+    esac
+    mount_dir="$base/$name"
     [[ $source == "$mount_dir" && $(get_label home) == "/home/$name" ]] || die 'Shared home path changed or is invalid.'
     [[ -d $base && ! -L $base && -O $base && -d $mount_dir && ! -L $mount_dir && -O $mount_dir ]] || die 'Shared home is missing, symlinked or not owned by you.'
     [[ -r $mount_dir && -w $mount_dir && -x $mount_dir ]] || die 'Shared home is not accessible; inspect its permissions.'
@@ -624,30 +639,123 @@ select_session_shell() {
     case $session_shell in /bin/bash|/bin/sh) ;; *) die 'Invalid shell detected.';; esac
     "${pod[@]}" exec "$name" /bin/sh -c 'test -x "$1"' sh "$session_shell" || die "Configured shell is missing: $session_shell"
 }
-# Append a guarded marker to startup files, without evaluating their contents.
-# Write as the actual account owner, with no host-side root or chmod of existing
-# files. Skip links/non-regular files instead of following them.
+# Set up the account's startup files, without evaluating their contents. Write
+# as the actual account owner, with no host-side root or chmod of existing
+# files. Skip links/non-regular files instead of following them. Every block
+# has its own marker: --setup-shell adds missing blocks to older homes and
+# never rewrites one (users may edit them).
 configure_prompt_for_user() {
     local account=$1 account_home=$2
     "${pod[@]}" exec -i --user "$account" --workdir / --env "HOME=$account_home" "$name" /bin/sh -s <<'PROMPT_SETUP'
 set -eu
 umask 077
 [ -d "$HOME" ] && [ -w "$HOME" ] || exit 1
-marker='# >>> podman-isolated prompt >>>'
+prompt_marker='# >>> airtight-box prompt >>>'
+shell_marker='# >>> airtight-box shell >>>'
+rcd_marker='# >>> airtight-box bashrc.d >>>'
 gui_marker='# >>> podman-isolated wayland >>>'
-# Each block has its own marker, so --setup-shell adds new blocks to old files.
+unsafe() {
+    [ -L "$1" ] || [ ! -f "$1" ] || [ ! -O "$1" ] || [ "$(stat -c %h "$1")" != 1 ] || [ ! -w "$1" ]
+}
+# A bind-mounted home starts empty: give it the distribution's startup files
+# (/etc/skel), as useradd -m would, before appending anything.
+skel_copy() {
+    [ -e "$HOME/$1" ] || [ -L "$HOME/$1" ] && return 0
+    [ -f "/etc/skel/$1" ] && [ ! -L "/etc/skel/$1" ] || return 0
+    cp "/etc/skel/$1" "$HOME/$1"
+}
+# Homes set up by older versions have a .bashrc made only of these blocks:
+# put the distribution's defaults back in front of them.
+only_blocks() {
+    awk '/^# >>> .* >>>$/ { inb=1; next } /^# <<< .* <<<$/ { inb=0; next } !inb && NF { other=1 } END { exit other }' "$1"
+}
+restore_skel_bashrc() {
+    f="$HOME/.bashrc"
+    [ -f /etc/skel/.bashrc ] && [ ! -L /etc/skel/.bashrc ] || return 0
+    [ -e "$f" ] && ! unsafe "$f" && only_blocks "$f" || return 0
+    tmp="$f.airtight-box.$$"
+    (set -C; cat /etc/skel/.bashrc "$f" > "$tmp") && mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+    printf 'Restored the distribution defaults in %s\n' "$f" >&2
+}
 append_block() {
     f=$1; m=$2
     if [ -e "$f" ] || [ -L "$f" ]; then
-        if [ -L "$f" ] || [ ! -f "$f" ] || [ ! -O "$f" ] || [ "$(stat -c %h "$f")" != 1 ] || [ ! -w "$f" ]; then
+        if unsafe "$f"; then
             printf 'Skipping unsafe or unwritable shell file: %s\n' "$f" >&2
             return 1
         fi
         if grep -Fqx "$m" "$f"; then return 0; fi
     fi
     printf '\n' >> "$f" || return 1
-    if [ "$m" = "$gui_marker" ]; then
-        cat >> "$f" <<'GUI_BLOCK'
+    case $m in
+    "$shell_marker") cat >> "$f" <<'SHELL_BLOCK'
+# >>> airtight-box shell >>>
+# Interactive Bash settings added by airtight-box. Edit freely: the block is
+# never rewritten (delete it and run airtight-box --setup-shell to restore it).
+if [ -n "${BASH_VERSION:-}" ]; then
+    case $- in
+        *i*)
+            # History: long, no duplicates, saved after every command (a box
+            # may be stopped with its shells still open).
+            HISTCONTROL=ignoreboth:erasedups
+            HISTSIZE=10000
+            HISTFILESIZE=20000
+            HISTTIMEFORMAT='%F %T  '
+            shopt -s histappend checkwinsize
+            case ${PROMPT_COMMAND:-} in
+                *'history -a'*) ;;
+                *) PROMPT_COMMAND="history -a${PROMPT_COMMAND:+; $PROMPT_COMMAND}" ;;
+            esac
+            # just: j as a short alias, TAB completion for both.
+            if command -v just >/dev/null 2>&1; then
+                alias j=just
+                if _ab_just=$(just --completions bash 2>/dev/null); then
+                    eval "$_ab_just"
+                    complete -F _just -o bashdefault -o default j 2>/dev/null
+                fi
+                unset _ab_just
+            fi
+            ;;
+    esac
+fi
+# <<< airtight-box shell <<<
+SHELL_BLOCK
+        ;;
+    "$rcd_marker") cat >> "$f" <<'RCD_BLOCK'
+# >>> airtight-box bashrc.d >>>
+# Personal settings, one file per topic (ls aliases: ~/.bashrc.d/ls-aliases.sh).
+if [ -d "$HOME/.bashrc.d" ]; then
+    for _ab_rc in "$HOME"/.bashrc.d/*; do
+        if [ -f "$_ab_rc" ]; then . "$_ab_rc"; fi
+    done
+    unset _ab_rc
+fi
+# <<< airtight-box bashrc.d <<<
+RCD_BLOCK
+        ;;
+    "$prompt_marker") cat >> "$f" <<'PROMPT_BLOCK'
+# >>> airtight-box prompt >>>
+# 🔒 marks a shell inside an airtight-box (distrobox uses 📦), 🔓 a
+# --sudo-session. Interactive Bash in a box only; replaces the 📦 of older
+# versions.
+case $- in
+    *i*)
+        if [ "${PODMAN_ISOLATED_CONTAINER:-}" = 1 ] && [ -n "${BASH_VERSION:-}" ]; then
+            if [ "${AIRTIGHT_BOX_MAINTENANCE:-}" = 1 ]; then _ab_mark='🔓 [MAINTENANCE]'; else _ab_mark='🔒'; fi
+            PS1=${PS1-}
+            PS1=${PS1#📦 }
+            case $PS1 in
+                *🔒*|*🔓*) ;;
+                ''|'\s-\v\$ '|'\s-\v\$') PS1="$_ab_mark [\\u@\\h \\W]\\$ " ;;
+                *) PS1="$_ab_mark $PS1" ;;
+            esac
+            unset _ab_mark
+        fi;;
+esac
+# <<< airtight-box prompt <<<
+PROMPT_BLOCK
+        ;;
+    "$gui_marker") cat >> "$f" <<'GUI_BLOCK'
 # >>> podman-isolated wayland >>>
 # Terminal integrations may pass the host's WAYLAND_DISPLAY/XDG_RUNTIME_DIR, or
 # a login may clear them: fall back to the socket mounted by airtight-box.
@@ -667,43 +775,58 @@ if [ -S /run/podman-wayland/wayland-0 ]; then
 fi
 # <<< podman-isolated wayland <<<
 GUI_BLOCK
-        return
-    fi
-    cat >> "$f" <<'PROMPT_BLOCK'
-# >>> podman-isolated prompt >>>
-# Only interactive shells inside a Podman container; no host prompt changes.
-case $- in
-    *i*)
-        if [ "${PODMAN_ISOLATED_CONTAINER:-}" = 1 ] || [ -f /run/.containerenv ]; then
-            if [ -n "${BASH_VERSION:-}" ]; then
-                case ${PS1-} in
-                    *📦*) ;;
-                    ''|'\s-\v\$ '|'\s-\v\$') PS1='📦 [\u@\h \W]\$ ' ;;
-                    *) PS1="📦 $PS1" ;;
-                esac
-            fi
-        fi;;
-esac
-# <<< podman-isolated prompt <<<
-PROMPT_BLOCK
+        ;;
+    esac
 }
-append_prompt() { append_block "$1" "$marker" && append_block "$1" "$gui_marker"; }
+# ~/.bashrc.d/ls-aliases.sh: created once, then left to the user.
+ls_aliases() {
+    d="$HOME/.bashrc.d"
+    if [ -L "$d" ] || { [ -e "$d" ] && { [ ! -d "$d" ] || [ ! -O "$d" ]; }; }; then
+        printf 'Skipping unsafe directory: %s\n' "$d" >&2
+        return 1
+    fi
+    [ -d "$d" ] || mkdir -m 700 "$d" || return 1
+    [ -e "$d/ls-aliases.sh" ] || [ -L "$d/ls-aliases.sh" ] && return 0
+    (set -C; cat > "$d/ls-aliases.sh") <<'LS_ALIASES'
+# Usual ls aliases, added by airtight-box. Edit freely: never rewritten.
+if ls --color=auto -d . >/dev/null 2>&1; then
+    alias ls='ls --color=auto'
+fi
+alias ll='ls -alF'
+alias la='ls -A'
+alias l='ls -CF'
+LS_ALIASES
+}
+status=0
+skel_copy .bashrc || status=1
+skel_copy .bash_logout || status=1
+restore_skel_bashrc || status=1
 # Bash interactive non-login shell reads .bashrc. Login shells read the first
 # existing file in this list. Don't create a .bash_profile that shadows .profile.
-status=0
-append_prompt "$HOME/.bashrc" || status=1
 login_file=
 for f in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
     if [ -e "$f" ] || [ -L "$f" ]; then login_file=$f; break; fi
 done
+if [ -z "$login_file" ]; then
+    for n in .bash_profile .profile; do skel_copy "$n" || status=1; done
+    for f in "$HOME/.bash_profile" "$HOME/.profile"; do
+        if [ -e "$f" ]; then login_file=$f; break; fi
+    done
+fi
+append_block "$HOME/.bashrc" "$shell_marker" || status=1
+if ! { [ -f "$HOME/.bashrc" ] && grep -q '\.bashrc\.d' "$HOME/.bashrc"; }; then
+    append_block "$HOME/.bashrc" "$rcd_marker" || status=1
+fi
+ls_aliases || status=1
+append_block "$HOME/.bashrc" "$prompt_marker" || status=1
+append_block "$HOME/.bashrc" "$gui_marker" || status=1
 if [ -n "$login_file" ]; then
-    append_prompt "$login_file" || status=1
-else
-    # Source the existing .bashrc for Bash login shells, without shadowing a
-    # previously existing login file. Do not source anything during setup.
-    if [ "$status" -eq 0 ]; then
-        (set -C; printf '%s\n' '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"' > "$HOME/.bash_profile") || status=1
-    fi
+    append_block "$login_file" "$prompt_marker" || status=1
+    append_block "$login_file" "$gui_marker" || status=1
+elif [ "$status" -eq 0 ]; then
+    # No login file anywhere: source .bashrc for Bash login shells. Do not
+    # source anything during setup.
+    (set -C; printf '%s\n' '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"' > "$HOME/.bash_profile") || status=1
 fi
 exit "$status"
 PROMPT_SETUP
@@ -726,11 +849,11 @@ enter_shell() {
     local op=$1 prompt
     select_session_shell
     if [[ $session_shell == /bin/bash ]]; then
-        prompt='📦 [\u@\h \W]\$ '
+        prompt='🔒 [\u@\h \W]\$ '
     elif [[ $op == --root ]]; then
-        prompt='📦 # '
+        prompt='🔒 # '
     else
-        prompt='📦 $ '
+        prompt='🔒 $ '
     fi
     local -a opts=(--env "SHELL=$session_shell" --env PODMAN_ISOLATED_CONTAINER=1 --env "PS1=$prompt")
     if [[ $op == --root ]]; then
@@ -834,7 +957,7 @@ manage() {
 bootstrap_code() {
     cat <<'BOOTSTRAP'
 set -eu
-u=$1; h=$2; requested=$3; profile=$4; gui=${5:-none}
+u=$1; h=$2; requested=$3; profile=$4; gui=${5:-none}; host=${6:-}
 export HOME=/root LANG=C.UTF-8 LC_ALL=C.UTF-8
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 fail() { printf 'Bootstrap: %s\n' "$*" >&2; exit 1; }
@@ -915,6 +1038,20 @@ fi
 awk -F: -v u="$u" -v h="$h" -v s="$shell" '$1==u && $3==1000 && $4==1000 && $6==h && $7==s {n++} END {exit !(n==1)}' /etc/passwd || fail 'Account validation failed.'
 # The private sudoers rule is never retained in a normal prepared image.
 rm -f -- /etc/sudoers.d/99-podman-isolated-maintenance
+# Boxes run with --no-hosts, so that Podman adds no host.containers.internal
+# entry pointing at the host: /etc/hosts is this file, from the image. Write
+# it so that localhost and the box's hostname resolve (sudo, Java, Gradle and
+# many test suites look the hostname up), the Debian way (127.0.1.1).
+if [ -n "$host" ]; then
+    rm -f /etc/hosts
+    cat > /etc/hosts <<HOSTS
+# Written by airtight-box. Podman does not manage this file (--no-hosts).
+127.0.0.1   localhost localhost.localdomain localhost4 localhost4.localdomain4
+::1         localhost localhost.localdomain localhost6 localhost6.localdomain6 ip6-localhost ip6-loopback
+127.0.1.1   $host
+HOSTS
+    chmod 644 /etc/hosts
+fi
 # Ubuntu/Debian place administrative commands in /usr/sbin. No host PATH.
 printf 'Bootstrap complete: %s (1000:1000), %s, %s\n' "$u" "$h" "$shell" >&2
 BOOTSTRAP
@@ -925,11 +1062,11 @@ bootstrap_caps=(--cap-drop=ALL --cap-add=CHOWN,DAC_OVERRIDE,FOWNER,FSETID,KILL,S
 bootstrap_network=pasta:--no-map-gw,--map-guest-addr,none,-t,none,-u,none,-T,none,-U,none
 bootstrap_env=(--env-host=false --http-proxy=false --unsetenv=DISPLAY --unsetenv=WAYLAND_DISPLAY --unsetenv=WAYLAND_SOCKET --unsetenv=DBUS_SESSION_BUS_ADDRESS --unsetenv=SSH_AUTH_SOCK --unsetenv=XDG_RUNTIME_DIR --env=HOME=/root --env=USER=root --env=LOGNAME=root --env=LANG=C.UTF-8 --env=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin)
 prepare_image() {
-    local source=$1 login=$2 dest_home=$3 requested=$4 profile=$5 gui_mode=${6:-none}
+    local source=$1 login=$2 dest_home=$3 requested=$4 profile=$5 gui_mode=${6:-none} hostname=${7:-}
     local temp="podman-isolated-bootstrap-$UID-$$-$RANDOM" cid tag
     tag="localhost/podman-isolated/prepared:$(date +%s)-$$-$RANDOM"
     printf 'Preparing account and base tools (%s) in %s\n' "$profile" "$source" >&2
-    cid=$("${pod[@]}" create --name "$temp" --pull=missing --runtime=crun --userns="$userns" --user=0:0 --passwd=false --network="$bootstrap_network" --pid=private --ipc=private --uts=private --cgroupns=private --security-opt=no-new-privileges --init "${bootstrap_caps[@]}" "${bootstrap_env[@]}" --image-volume=ignore --no-healthcheck --memory="$memory" --cpus="$cpus" --pids-limit="$pids" --workdir=/ --entrypoint=/bin/sh "$source" -c 'exec sleep infinity') || die 'Cannot create disposable bootstrap container.'
+    cid=$("${pod[@]}" create --name "$temp" --pull=missing --runtime=crun --userns="$userns" --user=0:0 --passwd=false --network="$bootstrap_network" --no-hosts --pid=private --ipc=private --uts=private --cgroupns=private --security-opt=no-new-privileges --init "${bootstrap_caps[@]}" "${bootstrap_env[@]}" --image-volume=ignore --no-healthcheck --memory="$memory" --cpus="$cpus" --pids-limit="$pids" --workdir=/ --entrypoint=/bin/sh "$source" -c 'exec sleep infinity') || die 'Cannot create disposable bootstrap container.'
     [[ $cid =~ ^[0-9a-f]{64}$ ]] || die "Unexpected bootstrap container ID: $cid"
     # Fail closed, cleaning up only our exact temporary container. The final
     # container and its home do not exist yet (or the home is unmodified).
@@ -937,7 +1074,7 @@ prepare_image() {
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
     "${pod[@]}" start "$cid" >/dev/null || die 'Bootstrap start failed.'
-    bootstrap_code | "${pod[@]}" exec -i --user 0:0 --workdir / "$cid" /bin/sh -s -- "$login" "$dest_home" "$requested" "$profile" "$gui_mode" || die 'Image bootstrap failed. Original image and home retained.'
+    bootstrap_code | "${pod[@]}" exec -i --user 0:0 --workdir / "$cid" /bin/sh -s -- "$login" "$dest_home" "$requested" "$profile" "$gui_mode" "$hostname" || die 'Image bootstrap failed. Original image and home retained.'
     prepared_shell=$("${pod[@]}" exec "$cid" /bin/sh -c 'awk -F: -v u="$1" '\''$1==u {print $7}'\'' /etc/passwd' sh "$login") || die 'Cannot read normalized shell.'
     case $prepared_shell in /bin/bash|/bin/sh) ;; *) die 'Invalid prepared shell.';; esac
     "${pod[@]}" stop "$cid" >/dev/null || die 'Cannot stop bootstrap container.'
@@ -1080,12 +1217,12 @@ sudo_session() (
         # Copy the existing process descriptor, preserving rlimits, labels and
         # other OCI attributes. Use a clean environment and no effective caps;
         # keep only the container's own GUI variables (socket already mounted).
-        (umask 077; jq --arg code "$1" --arg login "$login" --arg home "$home" --arg label "$label" --arg ns "$baseline_ns" --arg cg "$baseline_cgroup" --arg term "${TERM:-xterm-256color}" --arg prompt '📦 [MAINTENANCE \u@\h \W]\$ ' --argjson tty "$2" --argjson rows "$tty_rows" --argjson cols "$tty_cols" '
+        (umask 077; jq --arg code "$1" --arg login "$login" --arg home "$home" --arg label "$label" --arg ns "$baseline_ns" --arg cg "$baseline_cgroup" --arg term "${TERM:-xterm-256color}" --arg prompt '🔓 [MAINTENANCE \u@\h \W]\$ ' --argjson tty "$2" --argjson rows "$tty_rows" --argjson cols "$tty_cols" '
           .process | .noNewPrivileges=false | .terminal=$tty | .cwd=$home |
           (if $tty then .consoleSize={height:$rows,width:$cols} else del(.consoleSize) end) |
           .args=["/bin/sh","-c",$code,"sh",$label,$ns,$cg] |
           .capabilities.effective=[] | .capabilities.permitted=[] | .capabilities.inheritable=[] | .capabilities.ambient=[] |
-          .env=(["HOME="+$home,"USER="+$login,"LOGNAME="+$login,"SHELL=/bin/bash","LANG=C.UTF-8","PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin","TERM="+$term,"PS1="+$prompt,"PODMAN_ISOLATED_CONTAINER=1"]
+          .env=(["HOME="+$home,"USER="+$login,"LOGNAME="+$login,"SHELL=/bin/bash","LANG=C.UTF-8","PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin","TERM="+$term,"PS1="+$prompt,"PODMAN_ISOLATED_CONTAINER=1","AIRTIGHT_BOX_MAINTENANCE=1"]
                 + [.env[]? | select(test("^(WAYLAND_DISPLAY|XDG_RUNTIME_DIR|GDK_BACKEND|QT_QPA_PLATFORM)=[A-Za-z0-9_/.-]*$"))])
         ' "$dir/config.json" > "$dir/process.json")
     }
@@ -1512,7 +1649,7 @@ fi
 # Reject symlinks to prevent accidental exposure of unrelated host directories.
 [[ -n ${HOME:-} && $HOME == /* && -d $HOME ]] || die 'Invalid HOME.'
 host_home=$(realpath -e -- "$HOME")
-base="$host_home/podman-home"
+base="$host_home/airtight-home"
 [[ ! -L $base ]] || die "Refusing symlink: $base"
 if [[ ! -e $base ]]; then
     mkdir -m 700 -- "$base" || die "Cannot create $base"
@@ -1524,6 +1661,14 @@ base_mode=$(stat -c '%a' -- "$base")
 home_dir="$base/$name"
 [[ $home_dir != *:* && $home_dir != *$'\n'* ]] || die 'Unsupported character in bind-mount path.'
 [[ ! -L $home_dir ]] || die "Refusing symlink: $home_dir"
+# Homes used to live in ~/podman-home. No container with this name exists
+# (checked above), so nothing references the old path: move it, within the
+# same filesystem. An isolated home belongs to subordinate IDs, hence unshare.
+legacy_home="$host_home/podman-home/$name"
+if [[ ! -e $home_dir && ! -L $home_dir && -d $legacy_home && ! -L $legacy_home && ! -L $host_home/podman-home ]]; then
+    printf 'Moving the existing home %s -> %s\n' "$legacy_home" "$home_dir"
+    "${pod[@]}" unshare mv -T -- "$legacy_home" "$home_dir" || die "Cannot move $legacy_home; move it by hand: podman unshare mv $legacy_home $home_dir"
+fi
 if [[ -e $home_dir ]]; then
     [[ -d $home_dir ]] || die "Existing home is not a directory: $home_dir"
     if [[ $home_mode == shared ]]; then
@@ -1604,8 +1749,8 @@ fi
 
 # A normal development account; isolated is the default namespace policy.
 # Explicit size leaves enough IDs for system accounts (including nobody).
-inner_user=$(id -un)
-[[ $inner_user =~ ^[a-z_][a-z0-9_-]*$ && $inner_user != root ]] || die 'Unsupported host login name.'
+# The same account name in every box, whoever runs the script.
+inner_user=hal9000
 inner_home="/home/$name"
 inner_uid=1000; inner_gid=1000
 case $home_mode in
@@ -1625,11 +1770,11 @@ esac
 # committed locally; the final development container is created with the
 # original restrictive capability policy and no-new-privileges.
 original_image=$image
-prepare_image "$original_image" "$inner_user" "$inner_home" "$shell_requested" "$bootstrap" "$gui"
+prepare_image "$original_image" "$inner_user" "$inner_home" "$shell_requested" "$bootstrap" "$gui" "$name"
 image=$prepared_image
 inner_shell=$prepared_shell
 if [[ $shell_requested == auto && $inner_shell == /bin/sh ]]; then warn 'Bash not installed in the prepared image; using /bin/sh.'; fi
-if [[ $inner_shell == /bin/bash ]]; then default_prompt='📦 [\u@\h \W]\$ '; else default_prompt='📦 $ '; fi
+if [[ $inner_shell == /bin/bash ]]; then default_prompt='🔒 [\u@\h \W]\$ '; else default_prompt='🔒 $ '; fi
 args=(
     --name "$name" --hostname "$name"
     --runtime=crun
@@ -1738,8 +1883,8 @@ fi
 # Validate actual identity and account fields, not arbitrary GECOS text.
 # Check a fresh development exec, via /proc.
 if $packages; then expected_caps=800000db; else expected_caps=0; fi
-if ! "${pod[@]}" exec -i --user "$inner_uid:$inner_gid" "$name" /bin/sh -s -- "$inner_user" "$inner_home" "$expected_caps" "$inner_shell" <<'VALIDATE'
-expected_user=$1; expected_home=$2; expected_caps=$3; expected_shell=$4
+if ! "${pod[@]}" exec -i --user "$inner_uid:$inner_gid" "$name" /bin/sh -s -- "$inner_user" "$inner_home" "$expected_caps" "$inner_shell" "$name" <<'VALIDATE'
+expected_user=$1; expected_home=$2; expected_caps=$3; expected_shell=$4; expected_host=$5
 fail=0
 check() { if ! "$@"; then printf 'Validation failed: %s\n' "$*" >&2; fail=1; fi; }
 check test "$(id -u)" = 1000
@@ -1751,6 +1896,9 @@ check test -d "$HOME"
 check test -w "$HOME"
 check test -x "$HOME"
 check awk -F: -v u="$expected_user" -v h="$expected_home" -v s="$expected_shell" '$1==u && $3==1000 && $4==1000 && $6==h && $7==s { found=1 } END { exit !found }' /etc/passwd
+check awk -v h="$expected_host" '$1=="127.0.1.1" && $2==h { found=1 } END { exit !found }' /etc/hosts
+check awk '$1=="127.0.0.1" && $2=="localhost" { found=1 } END { exit !found }' /etc/hosts
+if grep -q 'host\.containers\.internal' /etc/hosts; then printf 'Validation failed: /etc/hosts points at the host\n' >&2; fail=1; fi
 if ! awk -v expected="$expected_caps" '/^Cap(Inh|Prm|Eff|Amb):/ { n++; if ($2 !~ /^0+$/) bad=1 } /^CapBnd:/ { v=$2; sub(/^0+/, "", v); if (v=="") v="0"; bnd=(v==expected) } /^NoNewPrivs:/ { nn=($2==1) } /^Seccomp:/ { sc=($2==2) } END { exit !(n==4 && !bad && bnd && nn && sc) }' /proc/$$/status; then
     printf 'Development process security validation failed:\n' >&2
     grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs|Seccomp):' /proc/$$/status >&2

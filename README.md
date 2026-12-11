@@ -3,8 +3,7 @@
 Persistent, rootless Podman containers for self-contained development
 environments. Each box has its own home, its own network namespace, no
 capabilities for the development user, and SELinux stays enforcing. A box
-can still use the GPU, open Wayland windows on your desktop and run the
-Android emulator through KVM.
+can still use the GPU, open Wayland windows on your desktop and use KVM.
 
 It is written for agentic development on your own projects: install what a
 project needs inside a box, let coding agents work there, and keep your host
@@ -20,7 +19,7 @@ injection hidden in a web page, issue or README it reads, a malicious install
 script in a dependency, or a plain mistake such as `rm -rf` in the wrong place.
 
 - The box sees only its own home (`/home/NAME`, stored on the host in
-  `~/podman-home/NAME`), never your real home, `~/.ssh` or browser profiles.
+  `~/airtight-home/NAME`), never your real home, `~/.ssh` or browser profiles.
 - The development user has no capabilities and runs with
   `no-new-privileges`. In `isolated` home mode it is not even your host UID.
 - Host D-Bus, X11, the Podman socket, `ssh-agent`/`gpg-agent` sockets and
@@ -35,8 +34,8 @@ What it does **not** do:
 - **It is not a virtual machine.** Boxes share the host kernel; a kernel
   exploit is a way out. For code you do not trust at all, use a VM.
 - **Network access is open.** Boxes use `pasta` with the host address
-  mapping and port forwarding disabled, but other hosts on your LAN may still
-  be reachable, and an agent can send out any secret that is inside its box.
+  mapping and port forwarding disabled (and no `host.containers.internal`
+  name), but other hosts on your LAN may still be reachable, and an agent can send out any secret that is inside its box.
   Give agents tokens scoped to one project, easy to revoke.
 - **Code comes back to the host.** Review scripts, build files and Git hooks
   written by an agent before you run them outside the box.
@@ -85,9 +84,17 @@ airtight-box --start myproject
 ```
 
 Creating a box runs a short bootstrap in a disposable container (account
-setup, basic tools with `--packages`), then creates the real box. If the image
-already has a user with UID 1000 (for example `vscode` in dev container
-images), that account is renamed to your login name.
+setup, `/etc/hosts`, basic tools with `--packages`), then creates the real
+box. The development user is always **`hal9000`** (UID/GID 1000), whoever runs
+the script: if the image already has a user with UID 1000 (`dev` in the
+[common-container](https://github.com/paolo-santucci/common-container) images,
+`vscode` in dev container images), that account is renamed.
+
+The box's `/etc/hosts` is written by the bootstrap: `localhost`, and the box's
+name on `127.0.1.1`, so tools that look up the hostname (`sudo`, Java, Gradle,
+many test suites) work. Podman's own management of the file is disabled
+(`--no-hosts`), so there is no `host.containers.internal` entry pointing at
+your host.
 
 Plain `podman start`, `stop` and `exec` keep working on every box.
 
@@ -101,7 +108,7 @@ airtight-box NAME [DISTRO[:TAG] | IMAGE] [options]
   --home-mode isolated|shared   Default: isolated
   --gpu auto|intel|nvidia|both|none  Default: auto
   --gui none|native|waypipe|wayland|isolated|headless  Default: none
-  --kvm                         Pass /dev/kvm (Android emulator, nested VMs)
+  --kvm                         Pass /dev/kvm (headless emulator tests, VMs)
   --packages                    Allow root package management (--root-run)
   --bootstrap auto|minimal|dev  Default: dev with --packages, minimal otherwise
   --shell auto|/bin/bash|/bin/sh
@@ -119,8 +126,14 @@ box. The home directory is reused and never deleted.
   Read the files from the host with `airtight-box --mount NAME` (SSHFS through
   `podman exec`, no SSH daemon or network port).
 - **shared**: the development user is mapped to your host user, so you can
-  open `~/podman-home/NAME` directly from the host. You lose UID separation,
+  open `~/airtight-home/NAME` directly from the host. You lose UID separation,
   but the rest of your home is still not mounted.
+
+Homes live in `~/airtight-home` (`~/podman-home` before). When you create a
+box and its home is still in `~/podman-home/NAME`, the script moves it to
+`~/airtight-home/NAME` (with `podman unshare`, because an isolated home
+belongs to subordinate UIDs). Boxes created before the change keep using
+their old path until you recreate them.
 
 ### Resources
 
@@ -149,13 +162,9 @@ boxes with `airtight-box` (`--start`, `--enter`, `--restart`) rather than plain
 desktop session; after you log out and in again, `airtight-box --enter` tells
 you to run `airtight-box --restart NAME`.
 
-X11 apps (the Android emulator, Android Studio) can run in a rootful
-`Xwayland` started inside the box, so they never see your host's X11 apps:
-
-```bash
-Xwayland :1 -geometry 1280x900 &
-DISPLAY=:1 QT_QPA_PLATFORM=xcb emulator -avd Pixel_8
-```
+X11 apps cannot get GPU rendering in a box: it exposes render nodes only,
+no DRM primary node and no X server. For the Android emulator and Android
+Studio see [KVM and the Android emulator](#kvm-and-the-android-emulator).
 
 ## SELinux domain for Wayland and KVM
 
@@ -203,17 +212,29 @@ in that domain.
 
 ## KVM and the Android emulator
 
-`--kvm` passes `/dev/kvm` to the box (on Fedora it is mode 0666, and boxes keep
-your host groups). A typical Android box:
+**The emulator with a window belongs outside the box.** Its renderer needs an
+X display and the GPU through GLX, which a box cannot offer (no DRM primary
+node, no X server): it falls back to slow software rendering. Run it, and
+Android Studio, in the
+[`android-dev-support`](https://github.com/paolo-santucci/common-container/blob/main/docs/android-dev-support.md)
+distrobox, build the app in the box and install it from there with
+`adb install` (the box's home is under `~/airtight-home/NAME`). Only trusted
+Google binaries run in that distrobox, never project code.
+
+`--kvm` is still useful, as an opt-in, for what needs hardware virtualization
+**inside** the box:
+
+- a headless emulator (`-no-window -gpu swiftshader_indirect`) for
+  instrumented tests that an agent runs without touching your desktop;
+- QEMU or other virtual machines used by a project's tests.
+
+It passes `/dev/kvm` (on Fedora mode 0666; boxes keep your host groups) and
+runs the box in the `podman_isolated.process` SELinux domain. Without such a
+need, leave it off: `/dev/kvm` is more kernel surface.
 
 ```bash
-airtight-box android-dev --image ghcr.io/OWNER/IMAGE:TAG --packages \
-    --gpu both --gui wayland --kvm --home-mode shared --pids 4096 --memory 16g
+airtight-box myapp --image ghcr.io/OWNER/IMAGE:TAG --kvm --pids 4096 --memory 16g
 ```
-
-The emulator's bundled Qt only has the X11 platform plugin, so either run it
-headless (`-no-window`) and mirror it with `scrcpy`, which speaks Wayland, or
-use the `Xwayland` recipe above.
 
 ## Package management and maintenance
 
@@ -230,14 +251,30 @@ use the `Xwayland` recipe above.
 
 ## Shell
 
-Interactive Bash shells in a box show a 📦 prompt. A guarded block in
-`.bashrc` also restores the Wayland variables when a terminal integration
-passes your host's values, or a login shell clears them. For boxes created
-with an older version, add the new blocks with:
+A new home starts with the distribution's startup files from `/etc/skel`
+(`.bashrc`, `.profile` or `.bash_profile`, `.bash_logout`), as `useradd -m`
+would give it. The script then appends guarded blocks, each once:
+
+| Where | What |
+| --- | --- |
+| `.bashrc`, *airtight-box shell* | History: 10000 entries, no duplicates, timestamps, appended after every command (a stopped box loses nothing); `alias j=just` and TAB completion for `just` and `j` |
+| `.bashrc`, *airtight-box bashrc.d* | Sources `~/.bashrc.d/*`, unless the distribution's `.bashrc` already does (Fedora) |
+| `~/.bashrc.d/ls-aliases.sh` | `ls --color=auto`, `ll`, `la`, `l` |
+| `.bashrc` and the login file, *airtight-box prompt* | 🔒 at the start of the prompt in a box, so you can tell it from a distrobox (📦) or the host at a glance. A `--sudo-session` shows 🔓 |
+| `.bashrc` and the login file, *podman-isolated wayland* | Restores the Wayland variables when a terminal integration passes your host's values, or a login shell clears them |
+
+The blocks are never rewritten: edit them freely, or delete one and run
+`--setup-shell` to get it back. For boxes created with an older version, add
+the new blocks with:
 
 ```bash
 airtight-box --setup-shell NAME
 ```
+
+It also puts the distribution's defaults back in a `.bashrc` that older
+versions created with only their own blocks, and replaces the old 📦 prompt
+with 🔒. The development user name and `/etc/hosts` are fixed at creation:
+recreate the box to get `hal9000` and the new hosts file.
 
 ## Troubleshooting
 
@@ -248,14 +285,17 @@ airtight-box --setup-shell NAME
 | `The podman_isolated.process SELinux domain is not installed` | Install the policy (see above) |
 | A GUI app fails with SELinux denials | Learning phase, then `--selinux-learn` |
 | The emulator or Gradle dies after a few minutes | Memory or pids limit: recreate with `--pids 4096 --memory 16g`, check `journalctl -k \| grep -i oom` |
+| `unable to resolve host NAME`, Java `UnknownHostException` | A box created by an older version: `/etc/hosts` lacks the hostname. Recreate the box |
 
 ## Compatibility
 
 `airtight-box` was previously `podman-isolated.sh`. Boxes created with the old
 name keep working: container labels (`io.podman-isolated.*`), SELinux names
-(`podman_isolated.*`), host paths (`~/podman-home`, `~/.podman-isolated-gui`)
-and shell markers did not change. Two things you may want to do after
-switching:
+(`podman_isolated.*`), `~/.podman-isolated-gui` and the Wayland shell marker
+did not change. Boxes created before homes moved to `~/airtight-home` keep
+their `~/podman-home/NAME` home and their user name; new boxes use
+`~/airtight-home`, `~/airtight-mounts` (SSHFS) and `hal9000`. Two things you
+may want to do after switching:
 
 - Run `airtight-box --install-completion`. Completion files installed by the
   old name stay in `~/.local/share/bash-completion/completions/` and can be
