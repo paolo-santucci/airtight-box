@@ -88,7 +88,7 @@ setup, `/etc/hosts`, basic tools with `--packages`), then creates the real
 box. The development user is always **`hal9000`** (UID/GID 1000), whoever runs
 the script: if the image already has a user with UID 1000 (`dev` in the
 [common-container](https://github.com/paolo-santucci/common-container) images,
-`vscode` in dev container images), that account is renamed.
+`ubuntu` in the official Ubuntu images), that account is renamed.
 
 The box's `/etc/hosts` is written by the bootstrap: `localhost`, and the box's
 name on `127.0.1.1`, so tools that look up the hostname (`sudo`, Java, Gradle,
