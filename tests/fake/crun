@@ -1,0 +1,4 @@
+#!/bin/sh
+# Test double: --sudo-session only checks that crun exists before its lock.
+echo 'fake crun: not implemented' >&2
+exit 1

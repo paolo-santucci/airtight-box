@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Test double for the Podman commands airtight-box uses. Each container is a
+# directory $FAKE_PODMAN/containers/NAME holding its ID, state, labels and the
+# /proc/self/status and SELinux label its exec sessions would see. Every call
+# is appended to $FAKE_PODMAN/log.
+set -euo pipefail
+state=${FAKE_PODMAN:?}
+{ printf '%q ' "$@"; printf '\n'; } >> "$state/log"
+
+args=()
+for arg in "$@"; do
+    case $arg in --remote=*|--default-mounts-file=*) ;; *) args+=("$arg");; esac
+done
+set -- "${args[@]}"
+
+container() {
+    local dir
+    for dir in "$state"/containers/*; do
+        [[ -d $dir ]] || continue
+        if [[ ${dir##*/} == "$1" || $(<"$dir/id") == "$1" ]]; then
+            printf '%s' "$dir"
+            return 0
+        fi
+    done
+    printf 'Error: no such container %s\n' "$1" >&2
+    return 125
+}
+
+field() {
+    local key
+    case $1 in
+        '{{.Id}}'|'{{.ID}}') cat "$2/id";;
+        '{{.State.Running}}') cat "$2/running";;
+        '{{.HostConfig.Privileged}}') cat "$2/privileged";;
+        '{{.ProcessLabel}}') cat "$2/process_label";;
+        '{{.HostConfig.PidsLimit}}') cat "$2/pids";;
+        '{{.OCIRuntime}}') echo crun;;
+        '{{index .Config.Labels "'*'"}}')
+            key=${1#'{{index .Config.Labels "'}; key=${key%'"}}'}
+            if [[ -f $2/labels/$key ]]; then cat "$2/labels/$key"; else echo '<no value>'; fi;;
+        *) printf 'fake podman: unsupported template %s\n' "$1" >&2; exit 2;;
+    esac
+}
+
+inspect() {
+    [[ $1 == --format ]] || { echo 'fake podman: inspect needs --format' >&2; exit 2; }
+    local dir
+    dir=$(container "$3")
+    field "$2" "$dir"
+}
+
+# Real podman exec reads its detach keys (Ctrl-P Ctrl-Q) from stdin even
+# without a terminal, and ends the session when they arrive.
+detach_filter='
+import sys
+data = b""
+out = sys.stdout.buffer
+while True:
+    chunk = sys.stdin.buffer.read1(65536)
+    if not chunk:
+        break
+    data += chunk
+    cut = data.find(b"\x10\x11")
+    if cut >= 0:
+        out.write(data[:cut]); out.flush()
+        sys.exit(0)
+    out.write(data[:-1]); out.flush()
+    data = data[-1:]
+out.write(data); out.flush()
+'
+
+exec_session() {
+    local interactive=false detach=true dir code
+    while (( $# )); do
+        case $1 in
+            -i|--interactive) interactive=true; shift;;
+            -t|--tty) shift;;
+            -it|-ti) interactive=true; shift;;
+            --detach-keys=) detach=false; shift;;
+            --detach-keys=*) shift;;
+            --user|--env|--workdir) shift 2;;
+            --user=*|--env=*|--workdir=*|--preserve-fds=*) shift;;
+            -*) printf 'fake podman: unsupported exec option %s\n' "$1" >&2; exit 2;;
+            *) break;;
+        esac
+    done
+    dir=$(container "$1"); shift
+    [[ $(<"$dir/running") == true ]] || { echo 'Error: can only create exec sessions on running containers' >&2; exit 125; }
+    if [[ ${1:-} == /bin/sh && ${2:-} == -c ]]; then
+        code=$3
+        code=${code//'/proc/$$/status'/$dir/status}
+        code=${code//'/proc/$$/attr/current'/$dir/attr}
+        set -- "$1" "$2" "$code" "${@:4}"
+    fi
+    export HOME="$dir/home"
+    if $interactive && $detach; then
+        python3 -c "$detach_filter" | "$@"
+        exit "${PIPESTATUS[1]}"
+    fi
+    if ! $interactive; then exec "$@" </dev/null; fi
+    exec "$@"
+}
+
+case ${1:-} in
+    info)
+        case ${3:-} in
+            *Rootless*) echo true;;
+            *CgroupsVersion*) echo v2;;
+            *CgroupManager*) echo systemd;;
+            *) echo 'fake podman: unsupported info' >&2; exit 2;;
+        esac;;
+    container)
+        case ${2:-} in
+            exists) container "$3" >/dev/null 2>&1;;
+            inspect) shift 2; inspect "$@";;
+            *) echo 'fake podman: unsupported container command' >&2; exit 2;;
+        esac;;
+    inspect) shift; inspect "$@";;
+    start) dir=$(container "$2"); echo true > "$dir/running";;
+    stop) dir=$(container "$2"); echo false > "$dir/running";;
+    exec) shift; exec_session "$@";;
+    ps)
+        for dir in "$state"/containers/*; do
+            if [[ -f $dir/labels/io.podman-isolated.home ]]; then printf '%s\n' "${dir##*/}"; fi
+        done;;
+    *) printf 'fake podman: unsupported command %s\n' "${1:-}" >&2; exit 2;;
+esac

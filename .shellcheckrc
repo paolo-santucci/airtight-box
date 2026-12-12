@@ -1,0 +1,2 @@
+# Commas in option values (--cap-add=A,B, mount options) are not array separators.
+disable=SC2054

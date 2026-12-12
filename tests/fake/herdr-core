@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Test double for herdr-core (hc). Machines live in $FAKE_HERDR/machines.json
+# in the shape of `hc machine ls --json`. Adding a --via machine runs the
+# command as herdr-core does, with the line herdr-core sends, and expects the
+# fake `herdr-core connect` in the box to answer.
+set -euo pipefail
+state=${FAKE_HERDR:?}
+db=$state/machines.json
+[[ -f $db ]] || echo '{"machines":[]}' > "$db"
+{ printf '%q ' "$@"; printf '\n'; } >> "$state/log"
+
+connect_line='sh -c '\''p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x "$p" ] || { echo "herdr-core is not installed here" >&2; exit 127; }; exec "$p" connect'\'
+via() { sh -c "$1 \"\$1\"" sh "$2"; }
+
+case ${1:-} in
+    --version) echo 'herdr-core 0.1.23'; exit 0;;
+    connect) printf 'hello from %s\n' "$(id -u)"; exit 0;;
+    machine) shift;;
+    *) printf 'fake herdr-core: unsupported command %s\n' "${1:-}" >&2; exit 2;;
+esac
+
+case ${1:-} in
+    ls) cat "$db";;
+    add)
+        shift
+        name='' target='' install=false
+        while (( $# )); do
+            case $1 in
+                --name) name=$2; shift 2;;
+                --via) target=$2; shift 2;;
+                --install) install=true; shift;;
+                *) printf 'fake herdr-core: unsupported add option %s\n' "$1" >&2; exit 2;;
+            esac
+        done
+        [[ -n $name && -n $target ]] || { echo 'error: --via needs --name' >&2; exit 1; }
+        if jq -e --arg n "$name" '.machines[] | select(.name == $n)' "$db" >/dev/null; then
+            printf 'error: "%s" is already a machine here\n' "$name" >&2; exit 1
+        fi
+        platform=$(via "$target" 'uname -sm') || { printf 'error: cannot reach %s\n' "$target" >&2; exit 1; }
+        [[ -n $platform ]] || { echo 'error: no platform' >&2; exit 1; }
+        hello=$(via "$target" "$connect_line") || { printf 'error: cannot reach %s\n' "$target" >&2; exit 1; }
+        [[ $hello == 'hello from '* ]] || { printf 'error: unexpected answer %q\n' "$hello" >&2; exit 1; }
+        $install || { echo 'error: that machine has no hc; add --install to copy it' >&2; exit 1; }
+        jq --arg n "$name" --arg t "$target" \
+            '.machines += [{name: $n, target: $t, via: true, state: "connected", version: "0.1.23", host: $n, id: ("id-" + $n), temporary: false, network: false}]' \
+            "$db" > "$db.new" && mv "$db.new" "$db"
+        printf 'added %s: %s answers, hc 0.1.23\n' "$name" "$target";;
+    rm)
+        jq -e --arg n "$2" '.machines[] | select(.name == $n)' "$db" >/dev/null \
+            || { printf 'error: unknown machine "%s"\n' "$2" >&2; exit 1; }
+        jq --arg n "$2" '.machines |= map(select(.name != $n))' "$db" > "$db.new" && mv "$db.new" "$db"
+        printf 'removed %s; its terminals keep running there\n' "$2";;
+    *) printf 'fake herdr-core: unsupported machine command %s\n' "${1:-}" >&2; exit 2;;
+esac

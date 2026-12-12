@@ -56,6 +56,7 @@ What it does **not** do:
 | NVIDIA GPU | `nvidia-container-toolkit` with a CDI spec (`nvidia-ctk cdi list`) |
 | SSHFS access to isolated homes | `fuse-sshfs` (and `sftp-server` in the box) |
 | `--sudo-session` | `jq`, `flock`, `stty` |
+| Herdr (`--herdr-add`) | [herdr-core](https://herdr.dev/download) (Herdr Desktop installs it), `jq` |
 | TAB completion | `bash-completion` |
 
 ## Install
@@ -252,7 +253,61 @@ airtight-box myapp --image ghcr.io/OWNER/IMAGE:TAG --kvm --pids 4096 --memory 16
   original box with temporary passwordless `sudo`, for setup scripts that
   expect it. It requires a stopped box, runs a security preflight, and removes
   the sudoers rule and stops the box when you exit. Do not run agents or other
-  sessions in the box at the same time.
+  sessions in the box at the same time. Herdr connections are refused while
+  it runs, and it refuses to start while Herdr is connected.
+
+## Herdr
+
+[Herdr](https://herdr.dev) Desktop shows and drives the terminals of coding
+agents through herdr-core, on this computer and on other machines.
+airtight-box makes each box such a machine: a herdr-core runs inside the box
+as the development user, and the host's herdr-core reaches it through
+airtight-box itself, over the stdio channel of `podman exec`, as SSHFS does.
+No port, socket or file descriptor crosses the boundary. Agents, their
+terminals and their files stay in the box, and Herdr shows one machine per box.
+
+```bash
+# A box for agents: no GPU unless the project needs it, room for processes
+airtight-box myproject ubuntu:24.04 --packages --gpu none --pids 4096
+
+airtight-box --herdr-add myproject          # once per box
+hc run --on myproject --no-parent --bg --name agent \
+    --cwd /home/myproject/repo claude
+airtight-box --herdr-status myproject
+airtight-box --herdr-remove myproject       # forget it in Herdr
+```
+
+`--herdr-add` starts the box if needed, copies the host's herdr-core into
+`~/.local/bin` of the box (no download, root or network in the box) and
+registers the machine under the box's name, or under the name given as a
+second argument. From then on herdr-core runs `airtight-box --herdr-via NAME
+LINE` by itself each time it connects, and this transport:
+
+- never starts a stopped box: start it with `--start` and Herdr reconnects;
+- reaches the box by container ID, as UID 1000, with Podman's detach keys
+  turned off, so no byte sequence ends the connection;
+- has the shell in the box check itself before anything runs: UID 1000,
+  `NoNewPrivs`, a seccomp filter, no capabilities, the expected bounding set
+  and, with SELinux enforcing, the expected label;
+- holds the maintenance lock, shared, for as long as the connection lasts:
+  connections are refused during `--sudo-session`, and `--sudo-session`
+  refuses to start while Herdr is connected;
+- writes only to stderr, because stdout carries Herdr's protocol.
+
+`--stop` warns when Herdr is connected: the box's terminals and agents end
+with it. `--herdr-remove` forgets only registrations made by airtight-box, and
+programs in the box keep running until `--stop`. `--herdr-status` shows the
+box, the lock, open connections, the security check, both herdr-core versions
+and the registration.
+
+**Start work in a box with `--no-parent`.** When `hc run --on BOX` runs in a
+terminal that Herdr manages on the host, that terminal becomes the parent of
+the new program, and the box gets the right to type into it, which on a host
+shell means running commands on the host. `--no-parent` prevents it. Herdr is
+not a sandbox: the box is what keeps agents in check.
+
+herdr-core, its terminals and the agents count against the box's `--pids`
+limit (default 512, threads included): `--herdr-add` warns below 4096.
 
 ## Shell
 
@@ -293,6 +348,12 @@ recreate the box to get the user named after it and the new hosts file.
 | `unable to resolve host NAME`, Java `UnknownHostException` | A box created by an older version: `/etc/hosts` lacks the hostname. Recreate the box |
 | `The box name is also the development user's name` | Use a lowercase name (letters, digits, `-`, `_`), as for any Linux user |
 | `The image already has an account named NAME` | The box would reuse a system account's name (`daemon`, `users`, ...): choose another box name |
+| Herdr shows `NAME is stopped` or `unreachable` | The transport never starts a box: `airtight-box --start NAME`, and Herdr reconnects by itself |
+| Herdr shows `Maintenance in progress` | A `--sudo-session` is open on the box; Herdr reconnects after it ends |
+| `security check failed in the box` | The box lacks `NoNewPrivs`, seccomp or has capabilities: do not use it, check how it was created |
+| `herdr-core is not installed here` | `hc machine update MACHINE` copies it again |
+| `a different core answers there` | The box was recreated from an image whose machine-id changed: `--herdr-remove`, then `--herdr-add` |
+| `Herdr already has a machine named NAME` | Choose another machine name: `airtight-box --herdr-add NAME OTHER` |
 
 ## Compatibility
 
@@ -311,6 +372,13 @@ may want to do after switching:
 - Local SELinux rules are read from `~/.config/airtight-box/selinux-local.cil`.
   If only the old `~/.config/podman-isolated/selinux-local.cil` exists, it is
   still used.
+
+## Tests
+
+`bash tests/run.sh` runs the tests against fake Podman and herdr-core
+commands (`tests/fake`): the Herdr transport, its refusals and the lock, the
+registration actions and completion. They need Bash, `jq`, `flock` and
+Python 3, not Podman, and run in CI with ShellCheck.
 
 ## License
 
