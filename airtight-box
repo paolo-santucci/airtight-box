@@ -19,6 +19,8 @@ Usage: airtight-box NAME [DISTRO[:TAG] | IMAGE] [options]
        airtight-box --setup-shell NAME       Add prompt to an existing container
        airtight-box --sudo-session NAME      Temporary sudo in original container (experimental)
        airtight-box --root-run NAME COMMAND [ARG...]
+       airtight-box --herdr-add NAME [MACHINE]  Make the box a Herdr machine
+       airtight-box --herdr-remove|--herdr-status NAME
        airtight-box --completion bash       Emit Bash TAB completion
        airtight-box --install-completion    Install Bash TAB completion for your user
        airtight-box --selinux-policy [enforcing|permissive]  Emit the SELinux CIL module
@@ -73,6 +75,19 @@ Experimental: fails closed if runtime or security preflight does not match.
 --root-run runs one explicitly authorized command without changing sudo policy.
 The development user must have no effective, permitted, inheritable or ambient
 capabilities; --packages sets a limited bounding set for administrative exec.
+Herdr: --herdr-add registers the box with the host herdr-core (Herdr Desktop)
+as a machine, MACHINE defaulting to NAME, starts the box if needed and copies
+the host herdr-core into ~/.local/bin of the box: no download, root or network
+there. herdr-core reaches the box with --herdr-via NAME LINE, which it runs
+itself: podman exec -i as UID 1000, by container ID, with detach keys off and
+only bytes on stdin/stdout crossing the boundary (as SSHFS). It never starts a
+stopped box, is refused during --sudo-session (shared lock) and checks the exec
+shell first (UID, NoNewPrivs, seccomp, capabilities, SELinux label).
+--herdr-remove forgets only registrations made by this script; programs in the
+box keep running until --stop. --herdr-status shows state, maintenance lock,
+open connections and the registration. Start work in a box with
+hc run --on MACHINE --no-parent: from a Herdr terminal on the host, without
+--no-parent the box may type into that terminal. Requires herdr-core and jq.
 SSHFS: install fuse-sshfs on Fedora host and an OpenSSH sftp-server in the
 container (Fedora: openssh-server). No SSH daemon or network port needed.
 Isolated: SSHFS mounts are opt-in under ~/airtight-mounts/NAME.
@@ -894,7 +909,7 @@ manage() {
     case $op in
         --stop|--restart)
             if [[ $home_mode == isolated ]]; then unmount_home; fi
-            if running; then "${pod[@]}" stop "$name" >/dev/null; fi
+            if running; then herdr_stop_note; "${pod[@]}" stop "$name" >/dev/null; fi
             if [[ $gui == isolated || $gui == headless ]]; then weston_stop; fi
             if [[ $op == --stop ]]; then printf 'Stopped %s\n' "$name"; return; fi;;
         --gui-start) activate_weston; return;;
@@ -1097,6 +1112,26 @@ root_run() {
     if [[ -t 0 && -t 1 ]]; then tty+=(-t); fi
     exec "${pod[@]}" exec "${tty[@]}" --user 0:0 --env HOME=/root --env USER=root --env LOGNAME=root --env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --workdir /root "$name" "$@"
 }
+# Maintenance lock, one file per container ID in a private runtime directory:
+# --sudo-session holds it exclusively, each --herdr-via connection shared.
+# Sets runtime and lockdir.
+maintenance_lock_dir() {
+    runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
+    [[ $runtime == /* && -d $runtime && -O $runtime && ! -L $runtime && $(stat -c %a -- "$runtime") == 700 ]] || die 'Unsafe host runtime directory.'
+    lockdir="$runtime/podman-isolated-maintenance"
+    (umask 077; mkdir -p -- "$lockdir")
+    [[ -d $lockdir && ! -L $lockdir && -O $lockdir && $(stat -c %a -- "$lockdir") == 700 ]] || die 'Unsafe maintenance lock directory.'
+}
+# Current holders of a flock(2) lock, read from /proc/locks without taking
+# it: prints "SHARED EXCLUSIVE". Waiting requests (->) are not holders.
+lock_holders() {
+    local major minor inode key
+    if [[ ! -r /proc/locks ]] || ! read -r major minor inode < <(stat -c '%Hd %Ld %i' -- "$1" 2>/dev/null); then
+        printf '0 0\n'; return 0
+    fi
+    key=$(printf '%02x:%02x:%s' "$major" "$minor" "$inode")
+    awk -v key="$key" '$2 == "FLOCK" && $6 == key { if ($4 == "READ") r++; else if ($4 == "WRITE") w++ } END { printf "%d %d\n", r, w }' /proc/locks
+}
 # Experimental direct OCI exec: no new container, no snapshot and no changes
 # to the permanent OCI configuration. Only this process and its descendants
 # start with NNP=false; rootless namespaces and the original seccomp profile
@@ -1114,18 +1149,19 @@ sudo_session() (
     [[ $cid =~ ^[0-9a-f]{64}$ ]] || die 'Invalid container ID.'
     [[ $("${pod[@]}" inspect --format '{{.OCIRuntime}}' "$cid") == crun ]] || die 'Requires the crun runtime.'
     [[ $("${pod[@]}" inspect --format '{{.HostConfig.Privileged}}' "$cid") == false ]] || die 'Privileged containers are not supported.'
-    runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
-    [[ $runtime == /* && -d $runtime && -O $runtime && ! -L $runtime && $(stat -c %a -- "$runtime") == 700 ]] || die 'Unsafe host runtime directory.'
-    # Use a private lock directory. This prevents concurrent maintenance by
-    # this script, not independent Podman/Ptyxis clients; user must keep them closed.
-    lockdir="$runtime/podman-isolated-maintenance"
-    (umask 077; mkdir -p -- "$lockdir")
-    [[ -d $lockdir && ! -L $lockdir && -O $lockdir && $(stat -c %a -- "$lockdir") == 700 ]] || die 'Unsafe maintenance lock directory.'
+    # The lock prevents concurrent maintenance by this script and Herdr
+    # connections through --herdr-via, not independent Podman/Ptyxis clients;
+    # the user must keep those closed.
+    maintenance_lock_dir
     exec {lockfd}>"$lockdir/$cid.lock"
-    flock -n "$lockfd" || die 'A maintenance session is already active.'
+    if ! flock -n "$lockfd"; then
+        read -r shared exclusive < <(lock_holders "$lockdir/$cid.lock")
+        (( shared == 0 || exclusive > 0 )) || die "Herdr is connected to $2 ($shared connection(s)). Stop the box first, which also ends its agents: airtight-box --stop $2"
+        die 'A maintenance session is already active.'
+    fi
     name=$cid # Pin all subsequent operations to the original container ID.
     [[ $("${pod[@]}" inspect --format '{{.State.Running}}' "$cid") == false ]] || die "Stop the container and agents first: podman stop $2"
-    printf 'Maintenance of %s (original container, persistent system changes).\nClose all other terminals/agents. Do not start/exec this container concurrently.\nOnly execute trusted setup scripts. The container will stop on exit.\nContinue [y/N]? ' "$2" >&2
+    printf 'Maintenance of %s (original container, persistent system changes).\nClose all other terminals/agents. Do not start/exec this container concurrently.\nHerdr connections are refused until the session ends.\nOnly execute trusted setup scripts. The container will stop on exit.\nContinue [y/N]? ' "$2" >&2
     read -r answer; [[ $answer == y || $answer == Y ]] || die 'Maintenance cancelled.'
     [[ $("${pod[@]}" inspect --format '{{.State.Running}}' "$cid") == false ]] || die 'Container state changed or cannot be verified; aborting.'
     # Preserve the caller's terminal before direct OCI exec can switch it to raw mode.
@@ -1283,6 +1319,158 @@ exec /bin/bash --noprofile --norc -i'
     "${oci[@]}" exec --process "$dir/process.json" "$cid"
 )
 
+# Herdr (herdr-core): each box is a machine whose core runs inside it, reached
+# with --herdr-via over the stdio channel of podman exec, as SSHFS and Waypipe
+# are. Registrations are recognised by their transport command, so only those
+# made by this script are ever changed.
+herdr_ours_jq='def ours($box): .via == true and ((.target | split(" ")) as $w | ($w | length) == 3 and ($w[0] | endswith("/airtight-box")) and $w[1] == "--herdr-via" and $w[2] == $box);'
+herdr_tools() {
+    herdr=$(command -v herdr-core || command -v hc) || die 'herdr-core is not installed on the host: https://herdr.dev/download'
+    command -v jq >/dev/null || die 'jq is required.'
+}
+herdr_list() {
+    "$herdr" machine ls --json </dev/null || die 'herdr-core machine ls failed.'
+}
+# herdr-core runs the transport as: sh -c '<command> "$1"' sh LINE
+herdr_via_command() {
+    local self
+    self=$(realpath -s -- "$0") || die 'Cannot resolve the path of this script.'
+    [[ $self =~ ^/[A-Za-z0-9._/+-]+$ ]] || die "Install airtight-box in a path without spaces or special characters (for example ~/.local/bin): $self"
+    [[ -f $self && -x $self ]] || die "Not an executable file: $self"
+    printf '%s --herdr-via %s' "$self" "$1"
+}
+# A managed box, pinned to its container ID. Sets box, cid, name (the ID, for
+# get_label and running), bnd (expected CapBnd) and selabel.
+herdr_box() {
+    box=$1
+    "${pod[@]}" container exists "$box" || die "No box named $box."
+    cid=$("${pod[@]}" container inspect --format '{{.Id}}' "$box") || die "Cannot inspect $box."
+    [[ $cid =~ ^[0-9a-f]{64}$ ]] || die 'Invalid container ID.'
+    name=$cid
+    [[ $(get_label user) == 1000:1000 && $(get_label home) == "/home/$box" ]] || die "$box is not a box managed by airtight-box."
+    [[ $("${pod[@]}" inspect --format '{{.HostConfig.Privileged}}' "$cid") == false ]] || die "$box is privileged."
+    if [[ $(get_label packages) == true ]]; then bnd=00000000800000db; else bnd=0000000000000000; fi
+    selabel=
+    if command -v getenforce >/dev/null && [[ $(getenforce) == Enforcing ]]; then
+        selabel=$("${pod[@]}" inspect --format '{{.ProcessLabel}}' "$cid")
+        [[ $selabel =~ ^[^:]+:[^:]+:(container_t|podman_isolated\.process):s0(:c[0-9]+(,c[0-9]+)*)?$ ]] || die "$box has a missing or unexpected SELinux label."
+    fi
+}
+# First process of the exec session in the box. It checks itself (UID,
+# NoNewPrivs, seccomp, capabilities, SELinux label), then runs the line.
+# Arguments: expected CapBnd, expected label or empty, line or empty.
+herdr_remote_code() {
+    cat <<'REMOTE'
+awk -v bnd="$1" '/^Uid:/ {u=($2==1000 && $3==1000 && $4==1000 && $5==1000)} /^NoNewPrivs:/ {n=($2==1)} /^Seccomp:/ {s=($2==2)} /^CapBnd:/ {b=($2==bnd)} /^Cap(Eff|Prm|Inh|Amb):/ {k++; if ($2 !~ /^0+$/) bad=1} END {exit !(u && n && s && b && k==4 && !bad)}' "/proc/$$/status" || { echo 'airtight-box: security check failed in the box (UID, NoNewPrivs, seccomp or capabilities).' >&2; exit 1; }
+if [ -n "$2" ] && [ "$(tr -d '\000' < "/proc/$$/attr/current")" != "$2" ]; then echo 'airtight-box: unexpected SELinux label in the box.' >&2; exit 1; fi
+[ -n "$3" ] || exit 0
+exec /bin/sh -c "$3"
+REMOTE
+}
+# Run by herdr-core, not by hand. Stdout belongs to its byte protocol, so all
+# messages go to stderr; Podman's detach keys are off, so no byte sequence
+# ends the session. The script stays the parent of podman exec, holding the
+# shared lock for as long as the connection lasts.
+herdr_via() {
+    (( $# == 3 )) && [[ -n $3 ]] || die 'Usage: --herdr-via NAME LINE (run by herdr-core; see --herdr-add)'
+    validate_name "$2"
+    {
+        local_engine
+        herdr_box "$2"
+        running || die "$box is stopped: airtight-box --start $box (Herdr reconnects by itself)."
+        maintenance_lock_dir
+    } </dev/null >&2
+    exec {lockfd}>"$lockdir/$cid.lock"
+    flock -n -s "$lockfd" || die "Maintenance in progress on $box (--sudo-session): Herdr reconnects after it ends."
+    "${pod[@]}" exec -i --detach-keys= --user 1000:1000 "$cid" /bin/sh -c "$(herdr_remote_code)" sh "$bnd" "$selabel" "$3"
+}
+herdr_add() {
+    (( $# == 2 || $# == 3 )) || die 'Usage: --herdr-add NAME [MACHINE]'
+    validate_name "$2"; local_engine; herdr_tools
+    local machine=${3:-$2} via list found pids
+    [[ $machine =~ ^[a-z0-9][a-z0-9_.-]{0,31}$ ]] || die "Not a valid Herdr machine name: $machine (1-32 of a-z 0-9 - _ . starting with a letter or digit). Choose one: airtight-box --herdr-add $2 MACHINE"
+    herdr_box "$2"
+    via=$(herdr_via_command "$box")
+    list=$(herdr_list)
+    found=$(jq -r --arg via "$via" '.machines[]? | select(.via == true and .target == $via) | .name' <<<"$list")
+    if [[ -n $found ]]; then
+        printf 'Already registered: %s is the Herdr machine %s.\n' "$box" "$found"
+        return 0
+    fi
+    found=$(jq -r --arg box "$box" "$herdr_ours_jq"' .machines[]? | select(ours($box)) | .name' <<<"$list")
+    [[ -z $found ]] || die "$box is already the Herdr machine $found, through another copy of airtight-box. Run airtight-box --herdr-remove $box first."
+    found=$(jq -r --arg m "$machine" '.machines[]? | select(.name == $m) | .target' <<<"$list")
+    [[ -z $found ]] || die "Herdr already has a machine named $machine ($found); nothing changed. Choose another name: airtight-box --herdr-add $box MACHINE"
+    if ! running; then start_managed; printf 'Started %s\n' "$box"; fi
+    pids=$("${pod[@]}" inspect --format '{{.HostConfig.PidsLimit}}' "$cid")
+    if [[ $pids =~ ^[0-9]+$ ]] && (( pids > 0 && pids < 4096 )); then
+        warn "$box allows $pids processes and threads (--pids). herdr-core, its terminals and the agents share them: recreate the box with --pids 4096 if you see fork errors."
+    fi
+    printf 'Registering %s as the Herdr machine %s; the host herdr-core is copied into ~/.local/bin of the box.\n' "$box" "$machine"
+    "$herdr" machine add --name "$machine" --install --via "$via" </dev/null || die "Registration failed. Details: airtight-box --herdr-status $box"
+    printf 'Start work in the box with --no-parent, so it gets no channel back to the host terminal:\n'
+    printf '  hc run --on %s --no-parent --bg --name TERMINAL --cwd /home/%s/PROJECT COMMAND\n' "$machine" "$box"
+}
+herdr_remove() {
+    (( $# == 2 )) || die 'Usage: --herdr-remove NAME'
+    (( EUID != 0 )) || die 'Run as your regular user, without sudo.'
+    validate_name "$2"; herdr_tools
+    local list machine found
+    list=$(herdr_list)
+    found=$(jq -r --arg box "$2" "$herdr_ours_jq"' .machines[]? | select(ours($box)) | .name' <<<"$list")
+    if [[ -z $found ]]; then
+        printf 'No Herdr machine reaches %s through airtight-box.\n' "$2"
+        return 0
+    fi
+    while IFS= read -r machine; do
+        "$herdr" machine rm "$machine" </dev/null || die "Cannot remove the Herdr machine $machine."
+    done <<<"$found"
+    printf 'Programs in %s keep running until: airtight-box --stop %s\n' "$2" "$2"
+}
+herdr_status() {
+    (( $# == 2 )) || die 'Usage: --herdr-status NAME'
+    validate_name "$2"; local_engine
+    herdr_box "$2"
+    local state=stopped shared exclusive version list found
+    if running; then state=running; fi
+    printf 'Box: %s (%s)\n' "$box" "$state"
+    maintenance_lock_dir
+    read -r shared exclusive < <(lock_holders "$lockdir/$cid.lock")
+    if (( exclusive > 0 )); then printf 'Maintenance: active (--sudo-session)\n'; else printf 'Maintenance: no\n'; fi
+    printf 'Herdr connections: %d\n' "$shared"
+    if [[ $state == running ]]; then
+        if "${pod[@]}" exec --user 1000:1000 "$cid" /bin/sh -c "$(herdr_remote_code)" sh "$bnd" "$selabel" '' </dev/null; then
+            printf 'Security check: passed\n'
+        else
+            printf 'Security check: FAILED (Herdr connections are refused)\n'
+        fi
+        # Printed from the box: keep only characters a version string needs.
+        version=$("${pod[@]}" exec --user 1000:1000 "$cid" /bin/sh -c 'p=$(command -v herdr-core) || p=$HOME/.local/bin/herdr-core; [ -x "$p" ] && "$p" --version' </dev/null 2>/dev/null | head -n 1 | LC_ALL=C tr -cd 'A-Za-z0-9 ._+()-' | head -c 80) || version=
+        printf 'Box herdr-core: %s\n' "${version:-not installed}"
+    fi
+    printf 'Transport: %s\n' "$(herdr_via_command "$box")"
+    if ! herdr=$(command -v herdr-core || command -v hc); then
+        printf 'Host herdr-core: not installed\n'
+        return 0
+    fi
+    printf 'Host herdr-core: %s\n' "$("$herdr" --version </dev/null 2>/dev/null | head -n 1)"
+    command -v jq >/dev/null || die 'jq is required.'
+    list=$(herdr_list)
+    found=$(jq -r --arg box "$box" "$herdr_ours_jq"' .machines[]? | select(ours($box)) | "Herdr machine: \(.name) (\(.state // "unknown"), hc \(.version // "?"))\(if .why then ": " + .why else "" end)"' <<<"$list")
+    printf '%s\n' "${found:-Herdr machine: not registered (airtight-box --herdr-add $box)}"
+}
+# Herdr connections end with the box, and so do its terminals and agents.
+herdr_stop_note() {
+    local cid file shared
+    cid=$("${pod[@]}" inspect --format '{{.Id}}' "$name") || return 0
+    file="${XDG_RUNTIME_DIR:-/run/user/$UID}/podman-isolated-maintenance/$cid.lock"
+    [[ -f $file && ! -L $file ]] || return 0
+    read -r shared _ < <(lock_holders "$file")
+    if (( shared > 0 )); then
+        warn "Herdr is connected to $name ($shared connection(s)): its terminals and agents in the box end now. Herdr reconnects after: airtight-box --start $name"
+    fi
+}
+
 # SELinux CIL module for the podman_isolated domain. It builds on the udica
 # container templates (base_container, net_container) and adds only the access
 # needed to talk to Mutter through the dedicated socket label, plus /dev/kvm.
@@ -1421,7 +1609,7 @@ _airtight_box_complete() {
     local cur=${COMP_WORDS[COMP_CWORD]-} prev='' item start=$COMP_CWORD
     local trim='' choices='' first=${COMP_WORDS[1]-}
     local -a engine=(podman --remote=false --default-mounts-file=/dev/null)
-    local actions='--start --stop --restart --enter --root --root-run --sudo-session --gui-start --gui-stop --gui-status --gui-run --mount --browse --unmount --setup-shell --completion --install-completion --selinux-policy --selinux-learn --help -h'
+    local actions='--start --stop --restart --enter --root --root-run --sudo-session --gui-start --gui-stop --gui-status --gui-run --mount --browse --unmount --setup-shell --herdr-add --herdr-remove --herdr-status --completion --install-completion --selinux-policy --selinux-learn --help -h'
     local options='--gpu --gui --gui-size --gui-renderer --distro --version --image --home-mode --shell --packages --kvm --bootstrap --memory --cpus --pids --help'
     local distros='fedora ubuntu debian archlinux arch alpine opensuse opensuse-tumbleweed almalinux rockylinux'
     COMPREPLY=()
@@ -1447,7 +1635,7 @@ _airtight_box_complete() {
         choices=$actions
     else
         case $first in
-            --start|--stop|--restart|--enter|--root|--root-run|--sudo-session|--gui-start|--gui-stop|--gui-status|--gui-run|--mount|--browse|--unmount|--setup-shell)
+            --start|--stop|--restart|--enter|--root|--root-run|--sudo-session|--gui-start|--gui-stop|--gui-status|--gui-run|--mount|--browse|--unmount|--setup-shell|--herdr-add|--herdr-remove|--herdr-status)
                 if (( start == 2 )); then
                     # Include stopped containers, but not unrelated Distroboxes.
                     # No fallback to remote engines or unfiltered container lists.
@@ -1457,7 +1645,8 @@ _airtight_box_complete() {
                     done < <("${engine[@]}" ps -a --filter label=io.podman-isolated.home --format '{{.Names}}' 2>/dev/null)
                 fi
                 # The remaining words of --gui-run/--root-run belong to an
-                # arbitrary command INSIDE the container, not this script.
+                # arbitrary command INSIDE the container, not this script;
+                # --herdr-add takes a new Herdr machine name.
                 return 0;;
             --completion)
                 if (( start == 2 )); then choices=bash; fi;;
@@ -1542,6 +1731,10 @@ case ${1:-} in
     --gui-run) gui_run "$@"; exit $?;;
     --sudo-session) sudo_session "$@"; exit $?;;
     --root-run) root_run "$@"; exit $?;;
+    --herdr-via) herdr_via "$@"; exit $?;;
+    --herdr-add) herdr_add "$@"; exit $?;;
+    --herdr-remove) herdr_remove "$@"; exit $?;;
+    --herdr-status) herdr_status "$@"; exit $?;;
     --start|--stop|--restart|--enter|--gui-start|--gui-stop|--gui-status|--root|--mount|--browse|--unmount|--setup-shell) manage "$@"; exit $?;;
 esac
 (( $# >= 1 )) || { usage >&2; exit 2; }
