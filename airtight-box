@@ -534,7 +534,7 @@ os.dup2(fd, 1)
 if fd > 1:
     os.close(fd)
 os.execvp(sys.argv[2], sys.argv[2:])
-' "$wp_sock" "${pod[@]}" exec -i "$name" /bin/sh -c "$(waypipe_server_code)" sh "$wp_token" "$@" &
+' "$wp_sock" "${pod[@]}" exec -i --detach-keys= "$name" /bin/sh -c "$(waypipe_server_code)" sh "$wp_token" "$@" &
     wp_bridge=$!
     # The wait builtin lets INT/TERM traps run immediately.
     wait "$wp_bridge" || rc=$?
@@ -552,6 +552,8 @@ warn_native_mounts() {
 }
 # SSHFS uses a private host-side wrapper instead of ssh. The SFTP server is
 # executed as the development UID, over stdin/stdout, without TCP or a daemon.
+# Byte channels over podman exec disable its detach keys: by default the
+# client ends the session on Ctrl-P Ctrl-Q (bytes 0x10 0x11), even without -t.
 mount_paths() {
     local host_home
     host_home=$(realpath -e -- "$HOME")
@@ -615,7 +617,7 @@ mount_home() {
     wrapper=$(mktemp "$runtime/podman-isolated-sshfs/sftp.XXXXXXXX")
     podbin=$(command -v podman)
     # Bash quoting applies to trusted host values only; sshfs arguments are ignored.
-    printf '#!/usr/bin/env bash\nexec %q --remote=false --default-mounts-file=/dev/null exec -i --user %q %q %q -d %q\n' "$podbin" "$user" "$cid" "$sftp" "$home" >"$wrapper"
+    printf '#!/usr/bin/env bash\nexec %q --remote=false --default-mounts-file=/dev/null exec -i --detach-keys= --user %q %q %q -d %q\n' "$podbin" "$user" "$cid" "$sftp" "$home" >"$wrapper"
     chmod 700 "$wrapper"
     # The source name is constant except for the validated container name.
     # No allow_other, no executable/suid/device files through the FUSE view.
