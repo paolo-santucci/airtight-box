@@ -1,0 +1,3 @@
+#!/bin/sh
+# Test double: SELinux mode from $FAKE_SELINUX.
+echo "${FAKE_SELINUX:-Disabled}"
