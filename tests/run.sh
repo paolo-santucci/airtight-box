@@ -107,7 +107,7 @@ refused 'privileged container' 'privileged' "$script" --herdr-via priv true
 refused 'invalid name' 'Invalid container name' "$script" --herdr-via '-x' true
 refused 'empty line' 'Usage' "$script" --herdr-via alpha ''
 refused 'missing line' 'Usage' "$script" --herdr-via alpha
-mkdir -p -m 700 "$lockdir"
+mkdir -m 700 "$lockdir"
 flock -x "$lockdir/$(box_id alpha).lock" -c "touch '$work/held'; sleep 3" &
 holder=$!
 while [[ ! -e $work/held ]]; do sleep 0.05; done
